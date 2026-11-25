@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Literal, Optional
 
 from langchain_aws import BedrockEmbeddings
 from langchain_cohere import CohereEmbeddings
@@ -47,6 +48,16 @@ loaders = {
 class DenseModelConfig:
     model_name: str
     is_multimodal: bool = False
+    # Task description put before each query (not the documents), for models
+    # trained with one, e.g. Qwen3-Embedding: "Instruct: {query_instruction}\nQuery:{query}".
+    # Stored in the index, so the retriever embeds queries the same way.
+    # Hugging Face text models only.
+    query_instruction: Optional[str] = None
+    # Weights' dtype, e.g. "bfloat16" for multi-billion-parameter models (half
+    # the memory of the float32 default; a 4B model in float32 can run out of
+    # GPU memory on batches of long chunks). Stored in the index too.
+    # Hugging Face text models only.
+    dtype: Optional[Literal["float32", "float16", "bfloat16"]] = None
 
     @property
     def organization(self) -> str:
@@ -71,6 +82,13 @@ class DenseModel(Embeddings):
     def from_config(
         cls, config: DenseModelConfig, device: str | None = None
     ) -> Embeddings:
+        for option in ("query_instruction", "dtype"):
+            if getattr(config, option) and (
+                config.organization != "HF" or config.is_multimodal
+            ):
+                raise ValueError(
+                    f"{option} is only supported for Hugging Face text models"
+                )
         if config.organization != "HF":
             return loaders[config.organization](model=config.model_name)
         with loading_model(f"the embedding model ({config.model_name})"):
@@ -79,6 +97,21 @@ class DenseModel(Embeddings):
             model_kwargs: dict = {"trust_remote_code": True}
             if device:
                 model_kwargs["device"] = str(device)
+            if config.dtype:
+                import torch
+
+                # passed on to transformers' from_pretrained
+                model_kwargs["model_kwargs"] = {
+                    "torch_dtype": getattr(torch, config.dtype)
+                }
+            query_encode_kwargs: dict = {}
+            if config.query_instruction:
+                # sentence-transformers prepends the prompt to each query
+                query_encode_kwargs["prompt"] = (
+                    f"Instruct: {config.query_instruction}\nQuery:"
+                )
             return HuggingFaceEmbeddings(
-                model_name=config.model_name, model_kwargs=model_kwargs
+                model_name=config.model_name,
+                model_kwargs=model_kwargs,
+                query_encode_kwargs=query_encode_kwargs,
             )

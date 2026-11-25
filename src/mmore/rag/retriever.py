@@ -17,7 +17,11 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.retrievers import BaseRetriever
 from langchain_milvus.utils.sparse import BaseSparseEmbedding
 from pymilvus import AnnSearchRequest, MilvusClient, RRFRanker, WeightedRanker
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from transformers import (
+    AutoModelForCausalLM,
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+)
 from transformers.modeling_utils import PreTrainedModel
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
@@ -31,6 +35,20 @@ logger = logging.getLogger(__name__)
 
 # https://milvus.io/docs/fr/limitations.md
 _MILVUS_QUERY_MAX_ROWS = 16384
+
+RerankerType = Literal["cross_encoder", "qwen3"]
+
+# Qwen3-Reranker's prompt (https://huggingface.co/Qwen/Qwen3-Reranker-4B): the
+# score of a document is log P("yes") against "no" as the next token.
+_QWEN3_RERANKER_PREFIX = (
+    "<|im_start|>system\nJudge whether the Document meets the requirements based on "
+    'the Query and the Instruct provided. Note that the answer can only be "yes" or '
+    '"no".<|im_end|>\n<|im_start|>user\n'
+)
+_QWEN3_RERANKER_SUFFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+_QWEN3_RERANKER_DEFAULT_INSTRUCTION = (
+    "Given a web search query, retrieve relevant passages that answer the query"
+)
 
 
 @dataclass
@@ -48,6 +66,15 @@ class RetrieverConfig:
     collection_name: str = "my_docs"
     use_web: bool = False
     reranker_model_name: Optional[str] = "BAAI/bge-reranker-base"
+    # "cross_encoder": a sequence classification model scoring (query, document)
+    # pairs, e.g. BAAI/bge-reranker-*. "qwen3": Qwen/Qwen3-Reranker-*, a causal
+    # LM scored by its "yes" token, with reranker_instruction as the task.
+    reranker_type: RerankerType = "cross_encoder"
+    reranker_instruction: str = _QWEN3_RERANKER_DEFAULT_INSTRUCTION
+    reranker_max_length: int = 1024
+    # Number of chunks retrieved for the reranker, of which the k best are kept.
+    # None: the reranker reorders the k retrieved chunks only.
+    rerank_candidates: Optional[int] = None
     jobs_per_gpu: int = 1
     # None below gives by default a queue size of num_gpu * jobs_per_gpu * 10
     max_queue_size: Optional[int] = None
@@ -67,6 +94,10 @@ class Retriever(BaseRetriever):
     reranker_tokenizer: Optional[PreTrainedTokenizerBase]
     hybrid_ranker: Literal["weighted", "rrf"] = "weighted"
     rrf_k: int = 60
+    reranker_type: RerankerType = "cross_encoder"
+    reranker_instruction: str = _QWEN3_RERANKER_DEFAULT_INSTRUCTION
+    reranker_max_length: int = 1024
+    rerank_candidates: Optional[int] = None
 
     _search_types = Literal["dense", "sparse", "hybrid"]
 
@@ -129,12 +160,25 @@ class Retriever(BaseRetriever):
                 else "cpu"
             )
             with loading_model(f"the reranker model ({config.reranker_model_name})"):
-                reranker_tokenizer = AutoTokenizer.from_pretrained(
-                    config.reranker_model_name
-                )
-                reranker_model = AutoModelForSequenceClassification.from_pretrained(
-                    config.reranker_model_name
-                ).to(device)
+                if config.reranker_type == "qwen3":
+                    reranker_tokenizer = AutoTokenizer.from_pretrained(
+                        config.reranker_model_name, padding_side="left"
+                    )
+                    # cast: transformers' typing of .to() on causal LMs rejects a device
+                    reranker_model = cast(
+                        Any,
+                        AutoModelForCausalLM.from_pretrained(
+                            config.reranker_model_name,
+                            torch_dtype=torch.bfloat16 if device == "cuda" else None,
+                        ),
+                    ).to(device)
+                else:
+                    reranker_tokenizer = AutoTokenizer.from_pretrained(
+                        config.reranker_model_name
+                    )
+                    reranker_model = AutoModelForSequenceClassification.from_pretrained(
+                        config.reranker_model_name
+                    ).to(device)
 
             logger.debug(f"Loaded reranker model: {config.reranker_model_name}")
         else:
@@ -151,6 +195,10 @@ class Retriever(BaseRetriever):
             use_web=config.use_web,
             reranker_model=reranker_model,
             reranker_tokenizer=reranker_tokenizer,
+            reranker_type=config.reranker_type,
+            reranker_instruction=config.reranker_instruction,
+            reranker_max_length=config.reranker_max_length,
+            rerank_candidates=config.rerank_candidates,
         )
 
     def with_models(
@@ -349,6 +397,48 @@ class Retriever(BaseRetriever):
             all_results.append(results)
         return all_results
 
+    @torch.no_grad()
+    def _cross_encoder_scores(self, query: str, texts: List[str]) -> torch.Tensor:
+        assert self.reranker_tokenizer is not None
+        assert self.reranker_model is not None
+        inputs = self.reranker_tokenizer(
+            [query] * len(texts),
+            texts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+        ).to(self.reranker_model.device)
+        return self.reranker_model(**inputs).logits.squeeze(-1)  # shape: (batch,)
+
+    @torch.no_grad()
+    def _qwen3_scores(self, query: str, texts: List[str]) -> torch.Tensor:
+        """log P("yes") of Qwen3-Reranker for each document, the document
+        truncated so that the prompt fits in reranker_max_length tokens."""
+        tok, model = self.reranker_tokenizer, self.reranker_model
+        assert tok is not None and model is not None
+        prefix = tok.encode(_QWEN3_RERANKER_PREFIX, add_special_tokens=False)
+        suffix = tok.encode(_QWEN3_RERANKER_SUFFIX, add_special_tokens=False)
+        room = self.reranker_max_length - len(prefix) - len(suffix)
+        ids = [
+            prefix
+            + tok.encode(
+                f"<Instruct>: {self.reranker_instruction}\n<Query>: {query}\n<Document>: {text}",
+                add_special_tokens=False,
+            )[:room]
+            + suffix
+            for text in texts
+        ]
+        inputs = tok.pad({"input_ids": ids}, padding=True, return_tensors="pt").to(
+            model.device
+        )
+        # Only the last position's logits (padding is on the left): the full
+        # (batch, length, vocabulary) tensor is ~11 GiB for 32 x 1024 tokens.
+        last = model(**inputs, logits_to_keep=1).logits[:, -1, :]
+        yes = tok.convert_tokens_to_ids("yes")
+        no = tok.convert_tokens_to_ids("no")
+        pair = torch.stack([last[:, no], last[:, yes]], dim=1).float()
+        return torch.log_softmax(pair, dim=1)[:, 1]
+
     def rerank(
         self, query: str, docs: List[Document], batch_size: int = 32
     ) -> List[Document]:
@@ -364,21 +454,11 @@ class Retriever(BaseRetriever):
         # Process documents in batches
         for i in range(0, len(docs), batch_size):
             batch_docs = docs[i : i + batch_size]
-
-            # Prepare query-doc pairs for the batch
-            inputs = self.reranker_tokenizer(
-                [query] * len(batch_docs),
-                [doc.page_content for doc in batch_docs],
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-            ).to(self.reranker_model.device)
-
-            # Forward pass on the batch
-            with torch.no_grad():
-                logits = self.reranker_model(**inputs).logits.squeeze(
-                    -1
-                )  # shape: (batch,)
+            texts = [doc.page_content for doc in batch_docs]
+            if self.reranker_type == "qwen3":
+                logits = self._qwen3_scores(query, texts)
+            else:
+                logits = self._cross_encoder_scores(query, texts)
 
             # Collect scores for this batch
             scores.extend((doc, score.item()) for doc, score in zip(batch_docs, logits))
@@ -420,6 +500,11 @@ class Retriever(BaseRetriever):
         if k == 0:
             return []
 
+        # With rerank_candidates, retrieve more chunks than k for the reranker
+        # to choose from, and keep its k best below.
+        widen = bool(self.reranker_model and self.rerank_candidates)
+        n_retrieve = max(k, cast(int, self.rerank_candidates)) if widen else k
+
         self._emit_stage("retrieve")
         time_start = time.perf_counter()
         results = self.retrieve(
@@ -427,7 +512,7 @@ class Retriever(BaseRetriever):
             collection_name=collection_name,
             partition_names=partition_names,
             min_score=min_score,
-            k=k,
+            k=n_retrieve,
             document_ids=document_ids,
         )
         retrieve_elapsed = time.perf_counter() - time_start
@@ -465,6 +550,8 @@ class Retriever(BaseRetriever):
             time_start = time.perf_counter()
             docs = self.rerank(query_input, docs)
             rerank_elapsed = time.perf_counter() - time_start
+            if widen:
+                docs = docs[:k]
 
         self._retrieve_seconds += retrieve_elapsed
         self._rerank_seconds += rerank_elapsed

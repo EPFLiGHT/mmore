@@ -6,6 +6,7 @@ then queries via the actual hybrid_search pipeline.
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from conftest import CHUNKED_CORPUS, CHUNKED_SAMPLE_DOCS, FakeSparseEmbedding
 from langchain_community.embeddings import FakeEmbeddings
 from langchain_core.documents import Document
@@ -304,3 +305,173 @@ def test_get_relevant_documents_missing_input_key(retriever):
             {"collection_name": _COLLECTION},
             run_manager=MagicMock(),
         )
+
+
+# ---------------------------------------------------------------------------
+# rerank_candidates, Qwen3-Reranker, query_instruction
+# ---------------------------------------------------------------------------
+
+
+def _with_reranker(retriever, **update):
+    return retriever.model_copy(
+        update={"reranker_model": MagicMock(), "reranker_tokenizer": MagicMock()}
+        | update
+    )
+
+
+@pytest.mark.parametrize("candidates, retrieved", [(None, 2), (4, 4), (1, 2)])
+def test_rerank_candidates_widens_retrieval_and_keeps_k(
+    retriever, candidates, retrieved
+):
+    r = _with_reranker(retriever, rerank_candidates=candidates)
+    with (
+        patch.object(Retriever, "retrieve", wraps=r.retrieve) as spy,
+        patch.object(Retriever, "rerank", side_effect=lambda q, d: d[::-1]),
+    ):
+        docs = r._get_relevant_documents(
+            "France", run_manager=MagicMock(), collection_name=_COLLECTION, k=2
+        )
+    assert spy.call_args.kwargs["k"] == retrieved
+    assert len(docs) == 2
+
+
+def test_rerank_candidates_ignored_without_reranker(retriever):
+    r = retriever.model_copy(update={"rerank_candidates": 4})
+    with patch.object(Retriever, "retrieve", wraps=r.retrieve) as spy:
+        r._get_relevant_documents(
+            "France", run_manager=MagicMock(), collection_name=_COLLECTION, k=2
+        )
+    assert spy.call_args.kwargs["k"] == 2
+
+
+class _CharTokenizer:
+    """One token per character; "yes" and "no" are tokens 1 and 2."""
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(c) for c in text]
+
+    def convert_tokens_to_ids(self, token):
+        return {"yes": 1, "no": 2}[token]
+
+    def pad(self, batch, padding, return_tensors):
+        from transformers import BatchEncoding
+
+        width = max(map(len, batch["input_ids"]))
+        rows = [[0] * (width - len(r)) + r for r in batch["input_ids"]]
+        return BatchEncoding(
+            {
+                "input_ids": torch.tensor(rows),
+                "attention_mask": (torch.tensor(rows) != 0).long(),
+            }
+        )
+
+
+class _CountA:
+    """Logit of "yes" at the last position: the number of "A" in the input."""
+
+    device = "cpu"
+
+    def __call__(self, input_ids, attention_mask, logits_to_keep=0):
+        assert (
+            logits_to_keep == 1
+        )  # the full logits tensor would not fit for real models
+        self.inputs = input_ids
+        logits = torch.zeros(*input_ids.shape, 3)
+        logits[:, -1, 1] = (input_ids == ord("A")).sum(-1).float()
+        return MagicMock(logits=logits)
+
+
+def test_qwen3_reranker_scores_with_its_prompt(retriever):
+    model = _CountA()
+    r = retriever.model_copy(
+        update={
+            "reranker_model": model,
+            "reranker_tokenizer": _CharTokenizer(),
+            "reranker_type": "qwen3",
+            "reranker_instruction": "Find law",
+        }
+    )
+    docs = [Document(page_content=t, metadata={}) for t in ("b", "AAA", "A")]
+    ranked = r.rerank("q?", docs)
+    assert [d.page_content for d in ranked] == ["AAA", "A", "b"]
+    assert all(d.metadata["rerank_score"] <= 0 for d in ranked)  # log P(yes)
+    text = "".join(map(chr, model.inputs[0][model.inputs[0] != 0].tolist()))
+    assert text.startswith("<|im_start|>system\nJudge whether")
+    assert "<Instruct>: Find law\n<Query>: q?\n<Document>: " in text
+    assert text.endswith("<think>\n\n</think>\n\n")
+
+
+def test_qwen3_reranker_truncates_the_document(retriever):
+    model = _CountA()
+    r = retriever.model_copy(
+        update={
+            "reranker_model": model,
+            "reranker_tokenizer": _CharTokenizer(),
+            "reranker_type": "qwen3",
+            "reranker_max_length": 400,
+        }
+    )
+    r.rerank("q?", [Document(page_content="A" * 5000, metadata={})])
+    assert model.inputs.shape[1] == 400
+
+
+def test_query_instruction_and_dtype_reach_sentence_transformers():
+    from mmore.rag.model import DenseModel
+
+    with patch("mmore.rag.model.dense.base.HuggingFaceEmbeddings") as hf:
+        DenseModel.from_config(
+            DenseModelConfig(model_name="some/model", query_instruction="Find law")
+        )
+        assert hf.call_args.kwargs["query_encode_kwargs"] == {
+            "prompt": "Instruct: Find law\nQuery:"
+        }
+        DenseModel.from_config(DenseModelConfig(model_name="some/model"))
+        assert hf.call_args.kwargs["query_encode_kwargs"] == {}
+    with patch("mmore.rag.model.dense.base.HuggingFaceEmbeddings") as hf:
+        DenseModel.from_config(
+            DenseModelConfig(model_name="some/model", dtype="bfloat16")
+        )
+        assert hf.call_args.kwargs["model_kwargs"]["model_kwargs"] == {
+            "torch_dtype": torch.bfloat16
+        }
+        DenseModel.from_config(DenseModelConfig(model_name="some/model"))
+        assert "model_kwargs" not in hf.call_args.kwargs["model_kwargs"]
+    with pytest.raises(ValueError, match="dtype"):
+        DenseModel.from_config(
+            DenseModelConfig(model_name="text-embedding-3-small", dtype="bfloat16")
+        )
+    with pytest.raises(ValueError, match="query_instruction"):
+        DenseModel.from_config(
+            DenseModelConfig(
+                model_name="text-embedding-3-small", query_instruction="Find law"
+            )
+        )
+
+
+def test_query_instruction_is_stored_in_the_index(tmp_path, populated_db):
+    from mmore.index.indexer import get_model_from_index
+
+    old = MilvusClient(populated_db, enable_sparse=True)
+    assert get_model_from_index(old, "dense_embedding", _COLLECTION) == (
+        DenseModelConfig(model_name="debug")
+    )
+    with patch(
+        "mmore.index.indexer.SparseModel.from_config",
+        return_value=FakeSparseEmbedding(),
+    ):
+        client = MilvusClient(str(tmp_path / "inst.db"), enable_sparse=True)
+        indexer = Indexer(
+            dense_model_config=DenseModelConfig(model_name="debug"),
+            sparse_model_config=SparseModelConfig(
+                model_name="naver/splade-cocondenser-selfdistil"
+            ),
+            client=client,
+        )
+        # "debug" is not a Hugging Face model, so set the instruction after loading
+        indexer.dense_model_config.query_instruction = "Find law"
+        indexer.dense_model_config.dtype = "bfloat16"
+        indexer.index_documents(CHUNKED_SAMPLE_DOCS, collection_name=_COLLECTION)
+    stored = get_model_from_index(client, "dense_embedding", _COLLECTION)
+    assert isinstance(stored, DenseModelConfig)
+    assert stored.query_instruction == "Find law"
+    assert stored.dtype == "bfloat16"

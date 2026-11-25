@@ -1,0 +1,31 @@
+# RAG with Qwen3 retrieval models, on an index built with
+# examples/index/qwen3/config.yaml. Needs a GPU: the 4B embedder embeds each
+# query and the 4B reranker scores 50 chunks per query.
+#
+# Retrieval: hybrid search returns rerank_candidates (50) chunks, Qwen3-Reranker-4B
+# scores each of them and the best k (5) go to the LLM. Without
+# rerank_candidates the reranker only reorders the k retrieved chunks.
+rag:
+  llm:
+    llm_name: OpenMeditron/meditron3-8b
+    max_new_tokens: 1200
+  retriever:
+    db:
+      uri: ./qwen3_demo.db
+      name: 'my_db'
+    hybrid_search_weight: 0.5
+    hybrid_ranker: rrf
+    k: 5
+    use_web: false
+    reranker_model_name: Qwen/Qwen3-Reranker-4B
+    reranker_type: qwen3
+    # Describe the task of your corpus here, e.g. "Given a question on
+    # international humanitarian law, judge whether the passage helps answer it"
+    reranker_instruction: Given a web search query, retrieve relevant passages that answer the query
+    reranker_max_length: 1024
+    rerank_candidates: 50
+  system_prompt: "Use the following context to answer the questions.\n\nContext:\n{context}"
+mode: local
+mode_args:
+  input_file: examples/rag/queries.jsonl
+  output_file: examples/rag/qwen3/output.json
