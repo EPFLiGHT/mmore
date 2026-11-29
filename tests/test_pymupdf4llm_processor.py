@@ -1,9 +1,16 @@
 import base64
 import io
+from typing import cast
 
+import numpy as np
 import pymupdf
 from PIL import Image
 
+from mmore.process.post_processor.chunker.multimodal import MultimodalChunker
+from mmore.process.post_processor.chunker.utils import (
+    ChunkMetadata,
+    MultimodalChunkerConfig,
+)
 from mmore.process.processors.base import ProcessorConfig
 from mmore.process.processors.pdf_pymupdf4llm_processor import PDFPyMuPDF4LLMProcessor
 
@@ -77,3 +84,37 @@ def test_pdf_extracts_pages_images_and_paragraph_offsets(monkeypatch, tmp_path):
         (expected.index("Last paragraph"), 1, 2),
         (len(expected), -1, -1),
     ]
+
+
+def test_real_pdf_images_survive_chunking(tmp_path):
+    data = io.BytesIO()
+    pixels = np.random.default_rng(1).integers(0, 256, (600, 600, 3), dtype=np.uint8)
+    Image.fromarray(pixels).save(data, format="PNG")
+    pdf_path = tmp_path / "two-pages.pdf"
+    with pymupdf.open() as pdf:
+        for page_num in range(2):
+            page = pdf.new_page()
+            page.insert_text((50, 50), f"Page {page_num + 1} contact@example.org")
+            page.insert_image(pymupdf.Rect(50, 100, 350, 400), stream=data.getvalue())
+        pdf.save(str(pdf_path))
+
+    processor = PDFPyMuPDF4LLMProcessor(
+        ProcessorConfig(
+            extract_images=True, custom_config={"output_path": str(tmp_path)}
+        )
+    )
+    sample = processor.process_fast(str(pdf_path))
+    chunks = MultimodalChunker.from_config(MultimodalChunkerConfig()).chunk(sample)
+
+    assert sample.text.count("contact@example.org") == 2
+    assert sample.text.count("<attachment>") == 2
+    assert len(sample.modalities) == 2
+    assert sum(len(chunk.modalities) for chunk in chunks) == 2
+    assert {
+        tuple(pos)
+        for chunk in chunks
+        for pos in cast(ChunkMetadata, chunk.metadata).paragraph_positions
+    } >= {
+        (0, 0),
+        (1, 0),
+    }
