@@ -85,7 +85,7 @@ class PDFPyMuPDF4LLMProcessor(pdf_processor.PDFProcessor):
 
             # keep_two_line_breaks preserves the blank lines that separate
             # Markdown blocks, which the paragraph_starts split relies on.
-            text = clean_text(text, keep_two_line_breaks=True)
+            text = clean_text(text, keep_two_line_breaks=True, preserve_emails=True)
 
             if not text.strip():
                 continue

@@ -25,7 +25,9 @@ def jsonl_path(path: str, filename: str = "final.jsonl") -> str:
     return os.path.normpath(os.path.join(path, filename))
 
 
-def clean_text(text: str, keep_two_line_breaks: bool = False) -> str:
+def clean_text(
+    text: str, keep_two_line_breaks: bool = False, preserve_emails: bool = False
+) -> str:
     """
     Clean a given text using `cleantext` library. https://pypi.org/project/clean-text/
 
@@ -35,6 +37,7 @@ def clean_text(text: str, keep_two_line_breaks: bool = False) -> str:
             collapsing them to a single newline, and keep line indentation. Needed
             to keep Markdown structure (paragraphs, tables, headings, nested lists,
             code blocks) intact.
+        preserve_emails (bool): Keep email addresses instead of replacing them.
 
     Returns:
         str: Cleaned text.
@@ -48,7 +51,7 @@ def clean_text(text: str, keep_two_line_breaks: bool = False) -> str:
         keep_two_line_breaks=keep_two_line_breaks,
         no_line_breaks=False,
         no_urls=False,
-        no_emails=True,
+        no_emails=not preserve_emails,
         no_phone_numbers=False,
         no_numbers=False,
         no_digits=False,
