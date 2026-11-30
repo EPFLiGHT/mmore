@@ -126,6 +126,7 @@ def build_process_config() -> str:
             "process_batch_sizes": [
                 {"URLProcessor": 40},
                 {"DOCXProcessor": 100},
+                {"PDFPyMuPDF4LLMProcessor": 4000},
                 {"PDFProcessor": 4000},
                 {"MediaProcessor": 40},
                 {"SpreadsheetProcessor": 100},
@@ -420,8 +421,9 @@ BUILDERS = {
 
 # Static list of processor class names — kept in sync with
 # src/mmore/process/processors/*.py. Used by the full-pipeline wizard so the
-# user can pick a subset rather than always shipping all 10.
+# user can pick a subset rather than always shipping all 11.
 _ALL_PROCESSORS: list[tuple[str, int]] = [
+    ("PDFPyMuPDF4LLMProcessor", 4000),
     ("PDFProcessor", 4000),
     ("DOCXProcessor", 100),
     ("PPTXProcessor", 100),

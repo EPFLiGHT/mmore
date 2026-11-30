@@ -26,6 +26,7 @@ default_config = {
         "node_batch_sizes": [
             {"URLProcessor": 40},
             {"DOCXProcessor": 100},
+            {"PDFPyMuPDF4LLMProcessor": 3000},
             {"PDFProcessor": 3000},
             {"MediaProcessor": 40},
             {"SpreadsheetProcessor": 100},

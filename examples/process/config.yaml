@@ -11,6 +11,7 @@ dispatcher_config:
   process_batch_sizes:
     - URLProcessor: 40
     - DOCXProcessor: 100
+    - PDFPyMuPDF4LLMProcessor: 4000
     - PDFProcessor: 4000
     - MediaProcessor: 40
     - SpreadsheetProcessor: 100
