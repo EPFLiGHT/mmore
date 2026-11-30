@@ -25,6 +25,9 @@ def jsonl_path(path: str, filename: str = "final.jsonl") -> str:
     return os.path.normpath(os.path.join(path, filename))
 
 
+ZERO_WIDTH_REGEX = re.compile(r"[\u200b-\u200d\u2060\ufeff]")
+
+
 def clean_text(
     text: str, keep_two_line_breaks: bool = False, preserve_emails: bool = False
 ) -> str:
@@ -67,9 +70,15 @@ def clean_text(
         lang="en",
     )
     if keep_two_line_breaks:
-        # Only drop trailing spaces and extra blank lines to preserve indentation
-        cleaned = "\n".join(line.rstrip() for line in cleaned.splitlines())
-        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip("\n")
+        # cleantext's whitespace normalization is off here, so do it by hand
+        # while keeping line indentation and blank lines
+        cleaned = ZERO_WIDTH_REGEX.sub("", cleaned)
+        lines = []
+        for line in cleaned.splitlines():
+            body = line.lstrip()
+            indent = re.sub(r"[^\S\t]", " ", line[: len(line) - len(body)])
+            lines.append(indent + re.sub(r"\s+", " ", body).rstrip())
+        cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip("\n")
     return cleaned
 
 

@@ -164,3 +164,13 @@ def test_real_pdf_images_survive_chunking(tmp_path):
         (0, 0),
         (1, 0),
     }
+
+
+def test_clean_text_keep_two_line_breaks_normalizes_inline_whitespace():
+    from mmore.process.utils import clean_text
+
+    text = "# Title here\n\n- a​b  c\t d\n  - child  item  \n\n\n\nEnd"
+    assert (
+        clean_text(text, keep_two_line_breaks=True)
+        == "# Title here\n\n- ab c d\n  - child item\n\nEnd"
+    )
