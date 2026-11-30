@@ -1,5 +1,6 @@
 import base64
 import io
+from contextlib import nullcontext
 from typing import cast
 
 import numpy as np
@@ -41,7 +42,7 @@ def test_pdf_preserves_email_addresses_and_links(monkeypatch):
     from mmore.process.processors import pdf_pymupdf4llm_processor as pdf_module
 
     text = "Contact contact@example.org or [email](mailto:contact@example.org)."
-    monkeypatch.setattr(pdf_module.pymupdf, "Document", lambda _: None)
+    monkeypatch.setattr(pdf_module.pymupdf, "Document", lambda _: nullcontext())
     monkeypatch.setattr(
         pdf_module.pymupdf4llm, "to_markdown", lambda *args, **kwargs: [{"text": text}]
     )
@@ -52,6 +53,29 @@ def test_pdf_preserves_email_addresses_and_links(monkeypatch):
     )
 
     assert PDFPyMuPDF4LLMProcessor().process_fast("test.pdf") == text
+
+
+def test_pdf_strips_picture_text_markup(monkeypatch):
+    from mmore.process.processors import pdf_pymupdf4llm_processor as pdf_module
+
+    text = (
+        "Intro\n\n<!-- Start of picture text -->\nAxis<br>Legend<br>"
+        "<!-- End of picture text -->\n\nOutro"
+    )
+    monkeypatch.setattr(pdf_module.pymupdf, "Document", lambda _: nullcontext())
+    monkeypatch.setattr(
+        pdf_module.pymupdf4llm, "to_markdown", lambda *args, **kwargs: [{"text": text}]
+    )
+    monkeypatch.setattr(
+        PDFPyMuPDF4LLMProcessor,
+        "create_sample",
+        lambda self, texts, images, metadata: texts[0],
+    )
+
+    assert (
+        PDFPyMuPDF4LLMProcessor().process_fast("test.pdf")
+        == "Intro\n\nAxis\nLegend\n\nOutro"
+    )
 
 
 def test_pdf_extracts_pages_images_and_paragraph_offsets(monkeypatch, tmp_path):

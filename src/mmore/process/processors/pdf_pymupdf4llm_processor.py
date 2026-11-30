@@ -21,34 +21,34 @@ import pymupdf
 import pymupdf4llm
 from PIL import Image
 
-from ...type import MultimodalSample
+from ...type import FileDescriptor, MultimodalSample
 from ..utils import clean_image, clean_text
-from . import pdf_processor
-from .base import Processor
+from .base import Processor, ProcessorConfig
 from .pdf_processor import PDFMetadata
 
 # pymupdf4llm writes images as markdown links, they need to be replaced by attachment tags.
 MD_IMG_REGEX = re.compile(r"!\[]\(([^)]*)\)")
+# Text found inside pictures is wrapped in HTML comment markers and <br> tags.
+PICTURE_TEXT_MARKER_REGEX = re.compile(r"<!-- (Start|End) of picture text -->\n?")
 
 DEFAULT_IMAGE_DPI = 300
 
 
-class PDFPyMuPDF4LLMProcessor(pdf_processor.PDFProcessor):
+class PDFPyMuPDF4LLMProcessor(Processor):
     """Extract PDF Markdown with pymupdf4llm in either processing mode."""
 
-    OPT_IN = False
+    def __init__(self, config=None):
+        super().__init__(config=config or ProcessorConfig())
+
+    @classmethod
+    def accepts(cls, file: FileDescriptor) -> bool:
+        return file.file_extension.lower() == ".pdf"
 
     def process(self, file_path: str) -> MultimodalSample:
         return self.process_fast(file_path)
 
-    def process_batch(
-        self, files_paths: List[str], fast_mode: bool = False, num_workers: int = 1
-    ) -> List[MultimodalSample]:
-        return Processor.process_batch(self, files_paths, fast_mode, num_workers)
-
     def process_fast(self, file_path: str) -> MultimodalSample:
         """Extract the PDF as per-page Markdown instead of the raw text layer."""
-        pdf_doc = pymupdf.Document(file_path)
         all_text_parts: List[str] = []
         embedded_images: List[Image.Image] = []
         paragraph_starts: List[
@@ -67,16 +67,17 @@ class PDFPyMuPDF4LLMProcessor(pdf_processor.PDFProcessor):
 
         current_position = 0
 
-        md_pages = cast(
-            List[dict],
-            pymupdf4llm.to_markdown(
-                pdf_doc,
-                page_chunks=True,
-                # encode images as base64 encoded string in markdown
-                embed_images=self.config.extract_images,
-                dpi=self.config.custom_config.get("image_dpi", DEFAULT_IMAGE_DPI),
-            ),
-        )
+        with pymupdf.Document(file_path) as pdf_doc:
+            md_pages = cast(
+                List[dict],
+                pymupdf4llm.to_markdown(
+                    pdf_doc,
+                    page_chunks=True,
+                    # encode images as base64 encoded string in markdown
+                    embed_images=self.config.extract_images,
+                    dpi=self.config.custom_config.get("image_dpi", DEFAULT_IMAGE_DPI),
+                ),
+            )
 
         for page_num, page in enumerate(md_pages):
             text = cast(str, page["text"])
@@ -90,6 +91,9 @@ class PDFPyMuPDF4LLMProcessor(pdf_processor.PDFProcessor):
                         embedded_images.append(image)
                         tag = self.config.attachment_tag
                 text = text.replace(f"![]({link})", tag, 1)
+
+            # keep the text found in pictures, drop its HTML markup
+            text = PICTURE_TEXT_MARKER_REGEX.sub("", text).replace("<br>", "\n")
 
             # keep_two_line_breaks preserves the blank lines that separate
             # Markdown blocks, which the paragraph_starts split relies on.
