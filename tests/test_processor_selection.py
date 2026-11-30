@@ -170,31 +170,28 @@ def test_dispatcher_buckets_multiple_files_and_ignores_unsupported(
 
 
 # ---------------------------------------------------------------------------
-# The two real PDF backends: PDFProcessor stays the default, the pymupdf4llm one
-# is reachable only when named in `processor_selection`
+# The pymupdf4llm backend is the default; Marker is opt-in.
 # ---------------------------------------------------------------------------
 
 
-def test_pdf_default_processor_is_unchanged():
-    from mmore.process.processors.pdf_processor import PDFProcessor
-
-    pdf_file = make_file_descriptor("test.pdf", ".pdf")
-
-    assert AutoProcessor.from_file(pdf_file) is PDFProcessor
-
-
-def test_pymupdf4llm_processor_is_opt_in():
+def test_pdf_default_processor_is_pymupdf4llm():
     from mmore.process.processors.pdf_pymupdf4llm_processor import (
         PDFPyMuPDF4LLMProcessor,
     )
 
     pdf_file = make_file_descriptor("test.pdf", ".pdf")
 
-    selected = AutoProcessor.from_file(
-        pdf_file, preferred_processor="PDFPyMuPDF4LLMProcessor"
-    )
+    assert AutoProcessor.from_file(pdf_file) is PDFPyMuPDF4LLMProcessor
 
-    assert selected is PDFPyMuPDF4LLMProcessor
+
+def test_marker_processor_is_opt_in():
+    from mmore.process.processors.pdf_processor import PDFProcessor
+
+    pdf_file = make_file_descriptor("test.pdf", ".pdf")
+
+    selected = AutoProcessor.from_file(pdf_file, preferred_processor="PDFProcessor")
+
+    assert selected is PDFProcessor
 
 
 def test_opt_in_processor_is_skipped_whatever_the_registry_order(monkeypatch):
@@ -203,16 +200,16 @@ def test_opt_in_processor_is_skipped_whatever_the_registry_order(monkeypatch):
         PDFPyMuPDF4LLMProcessor,
     )
 
-    # pymupdf4llm registered first: the default must still be PDFProcessor
+    # Marker registered first: the default must still be pymupdf4llm.
     monkeypatch.setattr(
         ProcessorRegistry,
         "_registry",
-        [PDFPyMuPDF4LLMProcessor, PDFProcessor],
+        [PDFProcessor, PDFPyMuPDF4LLMProcessor],
     )
     pdf_file = make_file_descriptor("test.pdf", ".pdf")
 
-    assert AutoProcessor.from_file(pdf_file) is PDFProcessor
+    assert AutoProcessor.from_file(pdf_file) is PDFPyMuPDF4LLMProcessor
     assert (
-        AutoProcessor.from_file(pdf_file, preferred_processor="PDFPyMuPDF4LLMProcessor")
-        is PDFPyMuPDF4LLMProcessor
+        AutoProcessor.from_file(pdf_file, preferred_processor="PDFProcessor")
+        is PDFProcessor
     )

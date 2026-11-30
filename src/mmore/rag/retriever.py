@@ -40,6 +40,7 @@ class RetrieverConfig:
     jobs_per_gpu: int = 1
     # None below gives by default a queue size of num_gpu * jobs_per_gpu * 10
     max_queue_size: Optional[int] = None
+    pdf_processor: str = "PDFPyMuPDF4LLMProcessor"
 
 
 class Retriever(BaseRetriever):

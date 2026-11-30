@@ -1,10 +1,9 @@
-"""PDF fast-mode extraction using pymupdf4llm, opt-in through `processor_selection`.
+"""Default PDF extraction using pymupdf4llm.
 Reference : https://pymupdf.readthedocs.io/en/latest/pymupdf4llm/api.html
 
 Select it per extension in the dispatcher config:
 
     dispatcher_config:
-      use_fast_processors: true
       processor_selection:
         ".pdf": PDFPyMuPDF4LLMProcessor
       processor_config:
@@ -25,6 +24,7 @@ from PIL import Image
 from ...type import MultimodalSample
 from ..utils import clean_image, clean_text
 from . import pdf_processor
+from .base import Processor
 from .pdf_processor import PDFMetadata
 
 # pymupdf4llm writes images as markdown links, they need to be replaced by attachment tags.
@@ -34,9 +34,17 @@ DEFAULT_IMAGE_DPI = 300
 
 
 class PDFPyMuPDF4LLMProcessor(pdf_processor.PDFProcessor):
-    """`PDFProcessor` whose fast mode extracts Markdown via pymupdf4llm."""
+    """Extract PDF Markdown with pymupdf4llm in either processing mode."""
 
-    OPT_IN = True
+    OPT_IN = False
+
+    def process(self, file_path: str) -> MultimodalSample:
+        return self.process_fast(file_path)
+
+    def process_batch(
+        self, files_paths: List[str], fast_mode: bool = False, num_workers: int = 1
+    ) -> List[MultimodalSample]:
+        return Processor.process_batch(self, files_paths, fast_mode, num_workers)
 
     def process_fast(self, file_path: str) -> MultimodalSample:
         """Extract the PDF as per-page Markdown instead of the raw text layer."""

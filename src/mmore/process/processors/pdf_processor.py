@@ -36,6 +36,7 @@ class PDFMetadata(DocumentMetadata):
 
 
 class PDFProcessor(Processor):
+    OPT_IN = True
     artifact_dict = None
     # One model set per device, so several GPUs can process in parallel
     artifacts_by_device: Dict[str, Any] = {}

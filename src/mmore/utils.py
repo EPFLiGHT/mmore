@@ -245,6 +245,7 @@ def process_files_default(
     ],
     device: Optional[str] = None,
     output_path: Optional[str] = None,
+    pdf_processor: str = "PDFPyMuPDF4LLMProcessor",
 ) -> List["MultimodalSample"]:
     from .process.crawler import Crawler, CrawlerConfig
     from .process.dispatcher import Dispatcher, DispatcherConfig
@@ -267,9 +268,8 @@ def process_files_default(
     # dispatching the processing
     dispatcher_config = DispatcherConfig(
         output_path=output_path,
-        # use pymupdf4llm by the api by default, should be configurable in the future
-        use_fast_processors=True,
-        processor_selection={".pdf": "PDFPyMuPDF4LLMProcessor"},
+        use_fast_processors=pdf_processor != "PDFProcessor",
+        processor_selection={".pdf": pdf_processor},
         extract_images=True,
         device=device,
         fail_on_error=True,

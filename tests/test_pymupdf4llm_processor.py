@@ -4,6 +4,7 @@ from typing import cast
 
 import numpy as np
 import pymupdf
+import pytest
 from PIL import Image
 
 from mmore.process.post_processor.chunker.multimodal import MultimodalChunker
@@ -13,6 +14,27 @@ from mmore.process.post_processor.chunker.utils import (
 )
 from mmore.process.processors.base import ProcessorConfig
 from mmore.process.processors.pdf_pymupdf4llm_processor import PDFPyMuPDF4LLMProcessor
+
+
+@pytest.mark.parametrize("fast_mode", [False, True])
+def test_pdf_backend_uses_pymupdf4llm_in_both_modes(fast_mode, tmp_path):
+    class InlinePool:
+        def imap(self, func, files):
+            return map(func, files)
+
+    pdf_path = tmp_path / "test.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((50, 50), "contact@example.org")
+        pdf.save(str(pdf_path))
+
+    processor = PDFPyMuPDF4LLMProcessor(
+        ProcessorConfig(custom_config={"output_path": str(tmp_path)})
+    )
+    processor.set_shared_pool(InlinePool())
+
+    samples = processor.process_batch([str(pdf_path)], fast_mode=fast_mode)
+    assert len(samples) == 1
+    assert "contact@example.org" in samples[0].text
 
 
 def test_pdf_preserves_email_addresses_and_links(monkeypatch):

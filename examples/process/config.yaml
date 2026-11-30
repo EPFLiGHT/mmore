@@ -42,6 +42,6 @@ dispatcher_config:
       - image_dpi: 300 # resolution figures are rendered at
 
   processor_selection:
-    # PDFProcessor: default pdf processor.
-    # PDFPyMuPDF4LLMProcessor: extracts Markdown via pymupdf4llm in fast mode.
-    ".pdf": PDFProcessor
+    # PDFPyMuPDF4LLMProcessor: default, extracts Markdown via pymupdf4llm.
+    # PDFProcessor: opt in to Marker (or PyMuPDF in fast mode).
+    ".pdf": PDFPyMuPDF4LLMProcessor
