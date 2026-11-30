@@ -268,7 +268,7 @@ def process_files_default(
     # dispatching the processing
     dispatcher_config = DispatcherConfig(
         output_path=output_path,
-        use_fast_processors=pdf_processor != "PDFProcessor",
+        use_fast_processors=False,
         processor_selection={".pdf": pdf_processor},
         extract_images=True,
         device=device,

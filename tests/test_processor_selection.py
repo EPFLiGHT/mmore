@@ -217,13 +217,8 @@ def test_opt_in_processor_is_skipped_whatever_the_registry_order(monkeypatch):
     )
 
 
-@pytest.mark.parametrize(
-    ("pdf_processor", "fast_mode"),
-    [("PDFPyMuPDF4LLMProcessor", True), ("PDFProcessor", False)],
-)
-def test_api_processing_respects_pdf_processor(
-    monkeypatch, tmp_path, pdf_processor, fast_mode
-):
+@pytest.mark.parametrize("pdf_processor", ["PDFPyMuPDF4LLMProcessor", "PDFProcessor"])
+def test_api_processing_respects_pdf_processor(monkeypatch, tmp_path, pdf_processor):
     from mmore.process.crawler import Crawler
     from mmore.process.dispatcher import Dispatcher
     from mmore.process.post_processor.pipeline import PPPipeline
@@ -240,4 +235,5 @@ def test_api_processing_respects_pdf_processor(
     process_files_default(str(tmp_path), "test", pdf_processor=pdf_processor)
 
     assert configs[0].processor_selection == {".pdf": pdf_processor}
-    assert configs[0].use_fast_processors is fast_mode
+    # fast mode is global, so the PDF choice must not turn it on for other files
+    assert configs[0].use_fast_processors is False
