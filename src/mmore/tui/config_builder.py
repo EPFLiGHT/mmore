@@ -520,6 +520,8 @@ def build_process_config_wizard() -> str:
             "processor_config": processor_config,
         },
     }
+    if "PDFProcessor" in selected and "PDFPyMuPDF4LLMProcessor" not in selected:
+        cfg["dispatcher_config"]["processor_selection"] = {".pdf": "PDFProcessor"}
     return _save("process", cfg)
 
 

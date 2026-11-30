@@ -107,8 +107,7 @@ def make_router(config_path: str) -> APIRouter:
     # Initialize the index database and the processors
     indexer = get_indexer(COLLECTION_NAME, MILVUS_URI, MILVUS_DB)
     milvus_client = indexer.client
-    # Marker and whisper are slow to load, so warm them up when Marker is used
-    register_all_processors(preload=config.pdf_processor == "PDFProcessor")
+    register_all_processors(preload=False)
 
     jobs = JobQueue(
         jobs_per_gpu=config.jobs_per_gpu,

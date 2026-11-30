@@ -624,7 +624,7 @@ def test_index_api_passes_pdf_processor_to_job(
     config_path.write_text(yaml.safe_dump(config))
     with (
         patch("mmore.run_index_api.UPLOAD_DIR", str(tmp_path)),
-        patch("mmore.run_index_api.register_all_processors"),
+        patch("mmore.run_index_api.register_all_processors") as register_processors,
         patch("mmore.run_index_api.get_indexer", return_value=milvus_indexer),
         patch(
             "mmore.run_index_api._process_files", return_value=[_fake_doc("test.pdf")]
@@ -632,6 +632,7 @@ def test_index_api_passes_pdf_processor_to_job(
     ):
         app = FastAPI()
         app.include_router(make_index_router(str(config_path)))
+        register_processors.assert_called_once_with(preload=False)
         with TestClient(app) as client:
             response = client.post(
                 "/v1/files",

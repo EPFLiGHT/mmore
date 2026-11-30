@@ -29,7 +29,9 @@ from .pdf_processor import PDFMetadata
 # pymupdf4llm writes images as markdown links, they need to be replaced by attachment tags.
 MD_IMG_REGEX = re.compile(r"!\[]\(([^)]*)\)")
 # Text found inside pictures is wrapped in HTML comment markers and <br> tags.
-PICTURE_TEXT_MARKER_REGEX = re.compile(r"<!-- (Start|End) of picture text -->\n?")
+PICTURE_TEXT_MARKER_REGEX = re.compile(
+    r"<!-- Start of picture text -->\n?(.*?)<!-- End of picture text -->\n?", re.DOTALL
+)
 
 DEFAULT_IMAGE_DPI = 300
 
@@ -93,7 +95,9 @@ class PDFPyMuPDF4LLMProcessor(Processor):
                 text = text.replace(f"![]({link})", tag, 1)
 
             # keep the text found in pictures, drop its HTML markup
-            text = PICTURE_TEXT_MARKER_REGEX.sub("", text).replace("<br>", "\n")
+            text = PICTURE_TEXT_MARKER_REGEX.sub(
+                lambda match: match.group(1).replace("<br>", "\n"), text
+            )
 
             # keep_two_line_breaks preserves the blank lines that separate
             # Markdown blocks, which the paragraph_starts split relies on.

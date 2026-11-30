@@ -59,8 +59,8 @@ def test_pdf_strips_picture_text_markup(monkeypatch):
     from mmore.process.processors import pdf_pymupdf4llm_processor as pdf_module
 
     text = (
-        "Intro\n\n<!-- Start of picture text -->\nAxis<br>Legend<br>"
-        "<!-- End of picture text -->\n\nOutro"
+        "Intro <br>\n\n<!-- Start of picture text -->\nAxis<br>Legend<br>"
+        "<!-- End of picture text -->\n\nOutro <br>"
     )
     monkeypatch.setattr(pdf_module.pymupdf, "Document", lambda _: nullcontext())
     monkeypatch.setattr(
@@ -74,7 +74,7 @@ def test_pdf_strips_picture_text_markup(monkeypatch):
 
     assert (
         PDFPyMuPDF4LLMProcessor().process_fast("test.pdf")
-        == "Intro\n\nAxis\nLegend\n\nOutro"
+        == "Intro <br>\n\nAxis\nLegend\n\nOutro <br>"
     )
 
 
@@ -166,11 +166,8 @@ def test_real_pdf_images_survive_chunking(tmp_path):
     }
 
 
-def test_clean_text_keep_two_line_breaks_normalizes_inline_whitespace():
+def test_clean_text_preserves_markdown_whitespace_and_joiners():
     from mmore.process.utils import clean_text
 
-    text = "# Title here\n\n- a​b  c\t d\n  - child  item  \n\n\n\nEnd"
-    assert (
-        clean_text(text, keep_two_line_breaks=True)
-        == "# Title here\n\n- ab c d\n  - child item\n\nEnd"
-    )
+    text = 'می‌روم 👩‍🔬\n\n```python\nprint("a  b")\n```\nline  \nnext'
+    assert clean_text(text, keep_two_line_breaks=True) == text
