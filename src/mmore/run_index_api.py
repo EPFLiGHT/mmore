@@ -2,11 +2,13 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import multiprocessing
 import os
 import shutil
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path as FilePath
 from typing import Any, Callable, Dict, List, Optional
@@ -131,6 +133,12 @@ def _json_type(value: Any) -> str:
         return "number"
     if isinstance(value, str):
         return "string"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    if value is None:
+        return "null"
     return type(value).__name__
 
 
@@ -154,6 +162,15 @@ def _validate_metadata_patch(patch: Dict[str, Any], rows: List[dict]) -> List[st
                 f"'{key}' must be a string, number, boolean or null, "
                 f"got {_json_type(value)}"
             )
+        elif isinstance(value, float) and not math.isfinite(value):
+            errors.append(f"'{key}' must be a finite number")
+        elif (
+            key == "filename"
+            and value is not None
+            and not (isinstance(value, str) and value.strip())
+        ):
+            # Used as the download name: must stay a non-empty string even when new
+            errors.append("'filename' must be a non-empty string")
         elif key in existing and key not in shared:
             errors.append(
                 f"'{key}' differs across the chunks of the file, "
@@ -251,6 +268,38 @@ def make_router(config_path: str) -> APIRouter:
                 detail=f"File with ID {file_id} not found in collection {collection_name}",
             )
         return rows
+
+    @contextmanager
+    def _reserved_file(file_id: str):
+        """Hold the file against upload/update jobs, 409 if one is in flight."""
+        try:
+            with jobs.reserve(file_id):
+                yield
+        except DuplicateJobError:
+            raise HTTPException(
+                status_code=409,
+                detail=f"File with ID {file_id} is being processed, retry later",
+            )
+
+    def _upsert_rows(file_id: str, collection_name: str, rows: List[dict]) -> None:
+        """Full-row upsert in batches: Milvus Lite does not support partial updates."""
+        written = 0
+        try:
+            for i in range(0, len(rows), FILE_ROWS_BATCH_SIZE):
+                batch = rows[i : i + FILE_ROWS_BATCH_SIZE]
+                milvus_client.upsert(collection_name=collection_name, data=batch)
+                written += len(batch)
+            milvus_client.flush(collection_name)
+        except Exception as e:
+            logger.error(
+                f"Patch of {file_id} failed after {written}/{len(rows)} chunks: {e}",
+                exc_info=True,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail=f"Patch failed after {written}/{len(rows)} chunks were "
+                f"written: {e}. The patch is idempotent, send it again",
+            )
 
     def _stage_upload(file: UploadFile, filename: str) -> tuple[str, str]:
         """Save the uploaded bytes now, while the request is alive.
@@ -564,6 +613,7 @@ def make_router(config_path: str) -> APIRouter:
                 },
             },
             404: {"description": "File or collection not found"},
+            409: {"description": "File is being processed, retry later"},
             500: {"description": "Internal error while deleting the file"},
         },
     )
@@ -590,15 +640,17 @@ def make_router(config_path: str) -> APIRouter:
                 )
             _existing_indexed_file(fileId, collection_name)
 
-            # Delete from vector database first. Ensure that a failure keeps the local copy
-            delete_result = milvus_client.delete(
-                collection_name=collection_name,
-                filter=f"document_id == {json.dumps(fileId)}",
-            )
-            logger.info(f"Deleted document from vector DB: {delete_result}")
+            # Held so a concurrent metadata patch cannot upsert the deleted chunks back
+            with _reserved_file(fileId):
+                # Delete from vector database first. Ensure that a failure keeps the local copy
+                delete_result = milvus_client.delete(
+                    collection_name=collection_name,
+                    filter=f"document_id == {json.dumps(fileId)}",
+                )
+                logger.info(f"Deleted document from vector DB: {delete_result}")
 
-            # Delete the physical file
-            os.remove(file_storage_path)
+                # Delete the physical file
+                os.remove(file_storage_path)
 
             return {
                 "status": "success",
@@ -738,7 +790,13 @@ def make_router(config_path: str) -> APIRouter:
             404: {"description": "File or collection not found"},
             422: {
                 "description": "Invalid patch (protected key, wrong "
-                "type, non-scalar value, or chunk-level key)"
+                "type, non-scalar or non-finite value, empty filename, "
+                "or chunk-level key)"
+            },
+            409: {"description": "File is being processed, retry later"},
+            500: {
+                "description": "Write failed midway, the file may be partially "
+                "patched: send the patch again"
             },
         },
     )
@@ -765,28 +823,25 @@ def make_router(config_path: str) -> APIRouter:
         if not patch:
             raise HTTPException(status_code=422, detail="Empty patch")
 
-        rows = _existing_file_rows(fileId, collection_name)
-        errors = _validate_metadata_patch(patch, rows)
-        if errors:
-            raise HTTPException(status_code=422, detail=errors)
+        # Read-modify-write of full rows: hold the file so no upload/update job
+        # rewrites its chunks meanwhile (the stale rows would be upserted back)
+        with _reserved_file(fileId):
+            rows = _existing_file_rows(fileId, collection_name)
+            errors = _validate_metadata_patch(patch, rows)
+            if errors:
+                raise HTTPException(status_code=422, detail=errors)
 
-        # Merge on every chunk: null deletes the key, the others are left untouched.
-        # Json body with null value is considered as python None type
-        # (https://docs.python.org/3/library/json.html#json-to-py-table)
-        for row in rows:
-            for key, value in patch.items():
-                if value is None:
-                    row.pop(key, None)
-                else:
-                    row[key] = value
+            # Merge on every chunk: null deletes the key, the others are left untouched.
+            # Json body with null value is considered as python None type
+            # (https://docs.python.org/3/library/json.html#json-to-py-table)
+            for row in rows:
+                for key, value in patch.items():
+                    if value is None:
+                        row.pop(key, None)
+                    else:
+                        row[key] = value
 
-        # Full-row upsert: current Milvus Lite version does not support partial updates
-        for i in range(0, len(rows), FILE_ROWS_BATCH_SIZE):
-            milvus_client.upsert(
-                collection_name=collection_name,
-                data=rows[i : i + FILE_ROWS_BATCH_SIZE],
-            )
-        milvus_client.flush(collection_name)
+            _upsert_rows(fileId, collection_name, rows)
 
         logger.info(f"Patched metadata of {fileId} ({len(rows)} chunks): {patch}")
         return {
@@ -819,11 +874,16 @@ def make_router(config_path: str) -> APIRouter:
                     }
                 },
             },
-            404: {"description": "Chunk or collection not found"},
+            404: {
+                "description": "Chunk or collection not found (a single-chunk "
+                "file has no chunk ID, use the file metadata endpoint)"
+            },
+            409: {"description": "File is being processed, retry later"},
             422: {
                 "description": "Invalid patch (protected key, wrong "
-                "type or non-scalar value)"
+                "type, non-scalar or non-finite value, empty filename)"
             },
+            500: {"description": "Write failed, send the patch again"},
         },
     )
     def patch_chunk_metadata(
@@ -853,34 +913,38 @@ def make_router(config_path: str) -> APIRouter:
         if not patch:
             raise HTTPException(status_code=422, detail="Empty patch")
 
-        rows = milvus_client.query(
-            collection_name=collection_name,
-            filter=f"id == {json.dumps(f'{fileId}+{chunkId}')}",
-            output_fields=["*"],
-            limit=1,
-        )
-        if not rows:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Chunk {chunkId} of file {fileId} not found "
-                f"in collection {collection_name}",
+        with _reserved_file(fileId):
+            # document_id is checked too: ids are not unique across files when a
+            # fileId contains '+' (file 'a' chunk 'b+1' vs file 'a+b' chunk '1')
+            rows = milvus_client.query(
+                collection_name=collection_name,
+                filter=f"id == {json.dumps(f'{fileId}+{chunkId}')} "
+                f"and document_id == {json.dumps(fileId)}",
+                output_fields=["*"],
+                limit=1,
             )
-        row = rows[0]
-        # A single chunk: only the protected keys, value and type checks apply
-        errors = _validate_metadata_patch(patch, [row])
-        if errors:
-            raise HTTPException(status_code=422, detail=errors)
+            if not rows:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Chunk {chunkId} of file {fileId} not found "
+                    f"in collection {collection_name} (a single-chunk file "
+                    f"has no chunk ID, patch it with /v1/files/{fileId}/metadata)",
+                )
+            row = rows[0]
+            # A single chunk: only the protected keys, value and type checks apply
+            errors = _validate_metadata_patch(patch, [row])
+            if errors:
+                raise HTTPException(status_code=422, detail=errors)
 
-        # Merge on this chunk only: null deletes the key.
-        # A JSON null in the body arrives as None: FastAPI parses it with json.loads
-        # (https://docs.python.org/3/library/json.html#json-to-py-table)
-        for key, value in patch.items():
-            if value is None:
-                row.pop(key, None)
-            else:
-                row[key] = value
-        milvus_client.upsert(collection_name=collection_name, data=[row])
-        milvus_client.flush(collection_name)
+            # Merge on this chunk only: null deletes the key.
+            # A JSON null in the body arrives as None: FastAPI parses it with json.loads
+            # (https://docs.python.org/3/library/json.html#json-to-py-table)
+            for key, value in patch.items():
+                if value is None:
+                    row.pop(key, None)
+                else:
+                    row[key] = value
+            _upsert_rows(fileId, collection_name, [row])
 
         logger.info(f"Patched metadata of chunk {fileId}+{chunkId}: {patch}")
         return {

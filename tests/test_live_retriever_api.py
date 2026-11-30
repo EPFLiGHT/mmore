@@ -25,9 +25,11 @@ from langchain_core.embeddings import DeterministicFakeEmbedding
 from pymilvus import MilvusClient
 
 from mmore.index.indexer import Indexer
+from mmore.job_queue import DuplicateJobError, JobQueue
 from mmore.rag.model import DenseModelConfig, SparseModelConfig
 from mmore.run_index_api import (
     _apply_uploaded_file_metadata,
+    _validate_metadata_patch,
 )
 from mmore.run_index_api import (
     make_router as make_index_router,
@@ -1469,6 +1471,7 @@ def test_patch_merges_new_keys_on_every_chunk(indexer_client, milvus_indexer):
         {"pages": "four"},  # type change number -> string
         {"pages": True},  # bool is not a number
         {"filename": 42},  # type change string -> number
+        {"filename": ""},  # filename must be a non-empty string
         {"chunk_no": 0},  # chunk-level key
         {"tags": ["a", "b"]},  # non-scalar
         {"file_path": None},  # protected keys cannot be deleted
@@ -1663,3 +1666,87 @@ def test_patch_chunk_in_other_collection(indexer_client, milvus_indexer):
     assert response.json()["collectionName"] == _OTHER_COLLECTION
     rows = _chunk_rows(milvus_indexer, "chunk-other-doc", _OTHER_COLLECTION)
     assert [("reviewed" in r) for r in rows] == [True, False, False]
+
+
+def test_validate_patch_new_filename_must_be_non_empty_string():
+    # A file indexed before filename was persisted has no filename key
+    rows = [{"id": "d+0", "document_id": "d", "pages": 4}]
+    assert _validate_metadata_patch({"filename": 42}, rows)
+    assert _validate_metadata_patch({"filename": "  "}, rows)
+    assert not _validate_metadata_patch({"filename": "ok.pdf"}, rows)
+    assert not _validate_metadata_patch({"filename": None}, rows)
+
+
+def test_validate_patch_rejects_non_finite_numbers():
+    rows = [{"id": "d+0", "document_id": "d", "pages": 4}]
+    for value in (float("nan"), float("inf"), float("-inf")):
+        assert _validate_metadata_patch({"pages": value}, rows)
+        assert _validate_metadata_patch({"score": value}, rows)
+
+
+def test_validate_patch_errors_use_json_type_names():
+    rows = [{"id": "d+0", "document_id": "d"}]
+    assert "got object" in _validate_metadata_patch({"tags": {"a": 1}}, rows)[0]
+    assert "got array" in _validate_metadata_patch({"tags": [1]}, rows)[0]
+
+
+def test_patch_nan_returns_422(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    _index_multi_chunk_file(milvus_indexer, upload_dir, "meta-nan-doc", _COLLECTION)
+
+    response = tc.patch(
+        "/v1/files/meta-nan-doc/metadata",
+        content='{"pages": NaN}',
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert {r["pages"] for r in _chunk_rows(milvus_indexer, "meta-nan-doc")} == {4}
+
+
+def test_patch_while_file_is_processing_returns_409(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    _index_multi_chunk_file(milvus_indexer, upload_dir, "meta-busy-doc", _COLLECTION)
+
+    with patch.object(JobQueue, "reserve", side_effect=DuplicateJobError("x")):
+        file_resp = tc.patch(
+            "/v1/files/meta-busy-doc/metadata", json={"filename": "x.pdf"}
+        )
+        chunk_resp = tc.patch(
+            "/v1/files/meta-busy-doc/chunks/0/metadata", json={"reviewed": True}
+        )
+
+    assert file_resp.status_code == 409
+    assert chunk_resp.status_code == 409
+    rows = _chunk_rows(milvus_indexer, "meta-busy-doc")
+    assert {r["filename"] for r in rows} == {"original.pdf"}
+    assert all("reviewed" not in r for r in rows)
+
+
+def test_patch_upsert_failure_returns_500_with_progress(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    _index_multi_chunk_file(milvus_indexer, upload_dir, "meta-fail-doc", _COLLECTION)
+
+    with patch.object(
+        milvus_indexer.client, "upsert", side_effect=RuntimeError("boom")
+    ):
+        response = tc.patch(
+            "/v1/files/meta-fail-doc/metadata", json={"filename": "x.pdf"}
+        )
+
+    assert response.status_code == 500
+    assert "0/3" in response.json()["detail"]
+
+
+def test_patch_chunk_does_not_touch_file_with_colliding_id(
+    indexer_client, milvus_indexer
+):
+    """File 'a' chunk 'b+1' and file 'a+b' chunk '1' share the id 'a+b+1'."""
+    tc, upload_dir, _ = indexer_client
+    _index_multi_chunk_file(milvus_indexer, upload_dir, "coll-a", _COLLECTION)
+    _index_multi_chunk_file(milvus_indexer, upload_dir, "coll-a+b", _COLLECTION)
+
+    response = tc.patch("/v1/files/coll-a/chunks/b+1/metadata", json={"reviewed": True})
+
+    assert response.status_code == 404
+    assert all("reviewed" not in r for r in _chunk_rows(milvus_indexer, "coll-a+b"))

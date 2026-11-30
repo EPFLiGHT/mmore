@@ -173,7 +173,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 }
 ```
 
-**Errors**: `404` file or collection not found, `500` internal error while deleting the file (vector DB or filesystem).
+**Errors**: `404` file or collection not found, `409` file being processed (upload/update job or metadata patch), `500` internal error while deleting the file (vector DB or filesystem).
 
 
 ### 📥 Download endpoint
@@ -243,7 +243,8 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/metadata?collectionName=my_
 
 - the patch is applied to every chunk of the file, embeddings are kept as is
 - the patch is a merge: a new key is added to every chunk, an existing key is updated, a key set to `null` is deleted from every chunk (deleting a missing key is a no-op)
-- values must be JSON scalars (string, number, boolean)
+- values must be finite JSON scalars (string, number, boolean), `filename` must be a non-empty string
+- the file is locked while patched: `409` if an upload/update job or another patch is in flight, and an update or delete sent meanwhile gets `409` too
 - an existing key keeps its type (a string stays a string, a number a number)
 - `id`, `document_id`, `text`, the embeddings, `file_path`, `processed_at` and `processor_type` are protected
 - the chunks are rewritten in batches, a failure midway can leave the file partially patched: the patch is idempotent, send it again
@@ -262,7 +263,7 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/metadata?collectionName=my_
 }
 ```
 
-**Errors**: `404` file or collection not found, `422` invalid patch (empty, protected key, wrong type, non-scalar value, or chunk-level key, including setting it to `null`), with the list of problems in `detail`.
+**Errors**: `404` file or collection not found, `409` file being processed, `422` invalid patch (empty, protected key, wrong type, non-scalar or non-finite value, empty `filename`, or chunk-level key, including setting it to `null`), with the list of problems in `detail`. `500` write failed midway (the patch is idempotent, send it again).
 
 #### 🧩 `PATCH /v1/files/{fileId}/chunks/{chunkId}/metadata`
 
@@ -271,7 +272,7 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/metadata?collectionName=my_
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `fileId` | `str` (path) | ID of the file |
-| `chunkId` | `str` (path) | ID of the chunk within the file (as returned by `/v1/retrieve`) |
+| `chunkId` | `str` (path) | ID of the chunk within the file (as returned by `/v1/retrieve`). A single-chunk file has no chunk ID (`chunkId: null`): patch it with `PATCH /v1/files/{fileId}/metadata`, which covers its only chunk |
 | `collectionName` | `str` (query, optional) | Collection the file is indexed in |
 | body | JSON object | Merged into the chunk's metadata: new keys are added, existing keys are updated, `null` deletes a key, others are left untouched |
 
@@ -301,7 +302,7 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/chunks/3/metadata" \
 }
 ```
 
-**Errors**: `404` chunk or collection not found, `422` invalid patch (empty, protected key, wrong type or non-scalar value), with the list of problems in `detail`.
+**Errors**: `404` chunk or collection not found, `409` file being processed, `422` invalid patch (empty, protected key, wrong type, non-scalar or non-finite value, empty `filename`), with the list of problems in `detail`.
 
 ### 🛰️ Job status endpoints
 

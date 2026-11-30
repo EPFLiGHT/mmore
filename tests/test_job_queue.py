@@ -92,3 +92,28 @@ def test_single_device_serializes():
 
     assert max(max_seen) == 1
     manager.shutdown()
+
+
+def test_reserve_blocks_jobs_and_is_blocked_by_them():
+    manager = JobQueue(devices=["cpu"])
+    with manager.reserve("f1"):
+        with pytest.raises(DuplicateJobError):
+            manager.submit("f1", "a.pdf", lambda device: {})
+        with pytest.raises(DuplicateJobError):
+            with manager.reserve("f1"):
+                pass
+    # Released on exit, even after an error inside the block
+    with pytest.raises(RuntimeError):
+        with manager.reserve("f1"):
+            raise RuntimeError
+    job_id = manager.submit("f1", "a.pdf", lambda device: {})
+    _wait_for(manager, job_id, "done")
+
+    release = threading.Event()
+    job_id = manager.submit("f2", "b.pdf", lambda device: release.wait() or {})
+    with pytest.raises(DuplicateJobError):
+        with manager.reserve("f2"):
+            pass
+    release.set()
+    _wait_for(manager, job_id, "done")
+    manager.shutdown()

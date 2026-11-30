@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Optional
@@ -120,6 +121,23 @@ class JobQueue:
         )
         self._executor.submit(self._run, job_id, work_fn)
         return job_id
+
+    @contextmanager
+    def reserve(self, file_id: str):
+        """Hold file_id for synchronous work outside the queue (e.g. a metadata patch).
+
+        Raises DuplicateJobError if a job or another reservation holds it, and
+        new jobs for file_id are rejected until the block exits.
+        """
+        with self._lock:
+            if file_id in self._reserved:
+                raise DuplicateJobError(file_id)
+            self._reserved.add(file_id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._reserved.discard(file_id)
 
     def get(self, job_id: str) -> Optional[Job]:
         return self._jobs.get(job_id)
