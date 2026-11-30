@@ -797,7 +797,9 @@ def test_upload_failed_processing_does_not_consume_id(indexer_client):
 def test_upload_bulk_files_success(indexer_client):
     tc, *_ = indexer_client
 
-    def fake_process(pool, input_dir, collection_name, extensions, device, output_path):
+    def fake_process(
+        pool, input_dir, collection_name, extensions, device, output_path, pdf_processor
+    ):
         # Each job processes a single file
         path = next(p for p in Path(input_dir).iterdir() if p.is_file())
         count = 2 if path.name.startswith("bulk-1") else 1
@@ -829,7 +831,9 @@ def test_upload_bulk_files_success(indexer_client):
 def test_upload_bulk_files_allows_duplicate_uploaded_filenames(indexer_client):
     tc, upload_dir, _ = indexer_client
 
-    def fake_process(pool, input_dir, collection_name, extensions, device, output_path):
+    def fake_process(
+        pool, input_dir, collection_name, extensions, device, output_path, pdf_processor
+    ):
         path = next(p for p in Path(input_dir).iterdir() if p.is_file())
         return [_fake_doc(str(path))]
 
@@ -889,7 +893,9 @@ def test_upload_bulk_failed_processing_does_not_consume_ids(indexer_client):
     for file_id in ids:
         assert not Path(upload_dir, file_id).exists()
 
-    def fake_process(pool, input_dir, collection_name, extensions, device, output_path):
+    def fake_process(
+        pool, input_dir, collection_name, extensions, device, output_path, pdf_processor
+    ):
         path = next(p for p in Path(input_dir).iterdir() if p.is_file())
         return [_fake_doc(str(path))]
 

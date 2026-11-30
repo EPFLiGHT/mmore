@@ -1,5 +1,7 @@
 import logging
 
+import pytest
+
 from mmore.process.crawler import DispatcherReadyResult
 from mmore.process.dispatcher import Dispatcher, DispatcherConfig
 from mmore.process.processors.base import AutoProcessor, ProcessorRegistry
@@ -213,3 +215,29 @@ def test_opt_in_processor_is_skipped_whatever_the_registry_order(monkeypatch):
         AutoProcessor.from_file(pdf_file, preferred_processor="PDFProcessor")
         is PDFProcessor
     )
+
+
+@pytest.mark.parametrize(
+    ("pdf_processor", "fast_mode"),
+    [("PDFPyMuPDF4LLMProcessor", True), ("PDFProcessor", False)],
+)
+def test_api_processing_respects_pdf_processor(
+    monkeypatch, tmp_path, pdf_processor, fast_mode
+):
+    from mmore.process.crawler import Crawler
+    from mmore.process.dispatcher import Dispatcher
+    from mmore.process.post_processor.pipeline import PPPipeline
+    from mmore.utils import process_files_default
+
+    monkeypatch.setattr(Crawler, "crawl", lambda self: None)
+    monkeypatch.setattr(Dispatcher, "__call__", lambda self: iter([]))
+    monkeypatch.setattr(PPPipeline, "from_config", lambda config: lambda docs: docs)
+    configs = []
+    monkeypatch.setattr(
+        Dispatcher, "__init__", lambda self, result, config: configs.append(config)
+    )
+
+    process_files_default(str(tmp_path), "test", pdf_processor=pdf_processor)
+
+    assert configs[0].processor_selection == {".pdf": pdf_processor}
+    assert configs[0].use_fast_processors is fast_mode
