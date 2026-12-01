@@ -10,6 +10,7 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path as FilePath
 from typing import Callable, List, Optional
+from urllib.parse import urlparse
 
 import grpc
 import torch
@@ -703,14 +704,21 @@ def make_router(config_path: str) -> APIRouter:
                     else:
                         _save_move_state(state_path, state)
 
-                    try:
-                        partitions: list[Optional[str]] = list(
-                            milvus_client.list_partitions(source)
-                        )
-                    except grpc.RpcError as e:
-                        if e.code() != grpc.StatusCode.UNIMPLEMENTED:
-                            raise
-                        partitions = [None]  # Milvus Lite has no partitions
+                    if urlparse(MILVUS_URI).scheme.lower() not in (
+                        "unix",
+                        "http",
+                        "https",
+                        "tcp",
+                        "grpc",
+                    ):
+                        partitions: list[Optional[str]] = [None]
+                    else:
+                        try:
+                            partitions = list(milvus_client.list_partitions(source))
+                        except grpc.RpcError as e:
+                            if e.code() != grpc.StatusCode.UNIMPLEMENTED:
+                                raise
+                            partitions = [None]
                     chunks = 0
                     for partition in partitions:
                         if partition and not milvus_client.has_partition(

@@ -1728,3 +1728,21 @@ def test_interrupted_move_cancellation_must_finish_deleting(
     assert retry_move.status_code == 409
     assert tc.delete(f"/v1/files/{file_id}").status_code == 200
     assert not file_path.exists()
+
+
+def test_move_lite_does_not_probe_partitions(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-lite-no-partition-probe"
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)],
+        collection_name=_COLLECTION,
+    )
+    with patch.object(milvus_indexer.client, "list_partitions") as list_partitions:
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+    assert response.status_code == 200
+    list_partitions.assert_not_called()
+    assert not _rows(milvus_indexer, _COLLECTION, file_id)
+    assert _rows(milvus_indexer, _OTHER_COLLECTION, file_id)
