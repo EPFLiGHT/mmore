@@ -7,6 +7,7 @@ cleaning, splitting, and aggregation.
 import json
 import logging
 import os
+import re
 from typing import List
 
 import numpy as np
@@ -24,24 +25,33 @@ def jsonl_path(path: str, filename: str = "final.jsonl") -> str:
     return os.path.normpath(os.path.join(path, filename))
 
 
-def clean_text(text: str) -> str:
+def clean_text(
+    text: str, keep_two_line_breaks: bool = False, preserve_emails: bool = False
+) -> str:
     """
     Clean a given text using `cleantext` library. https://pypi.org/project/clean-text/
 
     Args:
         text (str): Input text to be cleaned.
+        keep_two_line_breaks (bool): Preserve blank lines (``\n\n``) instead of
+            collapsing them to a single newline, and keep line indentation. Needed
+            to keep Markdown structure (paragraphs, tables, headings, nested lists,
+            code blocks) intact.
+        preserve_emails (bool): Keep email addresses instead of replacing them.
 
     Returns:
         str: Cleaned text.
     """
-    return clean(
+    cleaned = clean(
         text=text,
         fix_unicode=True,
         to_ascii=False,
         lower=False,
+        normalize_whitespace=not keep_two_line_breaks,
+        keep_two_line_breaks=keep_two_line_breaks,
         no_line_breaks=False,
         no_urls=False,
-        no_emails=True,
+        no_emails=not preserve_emails,
         no_phone_numbers=False,
         no_numbers=False,
         no_digits=False,
@@ -56,6 +66,35 @@ def clean_text(text: str) -> str:
         replace_with_currency_symbol="$",
         lang="en",
     )
+    if keep_two_line_breaks:
+        parts = []
+        outside = []
+        fence = None
+        for line in cleaned.splitlines(keepends=True):
+            match = re.match(r"^ {0,3}(`{3,}|~{3,})([^\n]*)", line)
+            if fence is None and match:
+                text_outside = re.sub(r"(?m)^[ \t]+$", "", "".join(outside))
+                parts.append(re.sub(r"\n{3,}", "\n\n", text_outside))
+                outside = []
+                fence = match.group(1)
+                parts.append(line)
+            elif fence is not None:
+                parts.append(line)
+                if (
+                    match
+                    and match.group(1)[0] == fence[0]
+                    and len(match.group(1)) >= len(fence)
+                    and not match.group(2).strip()
+                ):
+                    fence = None
+            else:
+                outside.append(line)
+        text_outside = re.sub(r"(?m)^[ \t]+$", "", "".join(outside))
+        parts.append(re.sub(r"\n{3,}", "\n\n", text_outside))
+        cleaned = "".join(parts).lstrip("\n")
+        if fence is None:
+            cleaned = cleaned.rstrip("\n")
+    return cleaned
 
 
 def clean_image(

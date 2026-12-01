@@ -94,7 +94,7 @@ def test_single_device_serializes():
     manager.shutdown()
 
 
-def test_reserve_blocks_jobs_and_is_blocked_by_them():
+def test_reserve_blocks_submit_and_releases():
     manager = JobQueue(devices=["cpu"])
     with manager.reserve("f1"):
         with pytest.raises(DuplicateJobError):
@@ -102,18 +102,37 @@ def test_reserve_blocks_jobs_and_is_blocked_by_them():
         with pytest.raises(DuplicateJobError):
             with manager.reserve("f1"):
                 pass
-    # Released on exit, even after an error inside the block
-    with pytest.raises(RuntimeError):
-        with manager.reserve("f1"):
-            raise RuntimeError
+
     job_id = manager.submit("f1", "a.pdf", lambda device: {})
     _wait_for(manager, job_id, "done")
+    manager.shutdown()
 
+
+def test_reserve_rejected_while_job_in_flight():
+    manager = JobQueue(devices=["cpu"])
     release = threading.Event()
-    job_id = manager.submit("f2", "b.pdf", lambda device: release.wait() or {})
+
+    def block(device):
+        release.wait()
+        return {}
+
+    job_id = manager.submit("f1", "a.pdf", block)
+    _wait_for(manager, job_id, "processing")
     with pytest.raises(DuplicateJobError):
-        with manager.reserve("f2"):
+        with manager.reserve("f1"):
             pass
+
     release.set()
     _wait_for(manager, job_id, "done")
+    manager.shutdown()
+
+
+def test_reserve_released_on_exception():
+    manager = JobQueue(devices=["cpu"])
+    with pytest.raises(RuntimeError):
+        with manager.reserve("f1"):
+            raise RuntimeError("boom")
+
+    with manager.reserve("f1"):
+        pass
     manager.shutdown()

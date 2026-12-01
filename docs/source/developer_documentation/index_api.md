@@ -30,7 +30,11 @@ db:
 collection_name: my_docs
 jobs_per_gpu: 1         # upload jobs processed per GPU at once
 max_queue_size: null    # pending-job cap
+pdf_processor: PDFPyMuPDF4LLMProcessor  # use PDFProcessor to opt in to Marker
 ```
+
+PDFs use PyMuPDF4LLM by default. Set `pdf_processor: PDFProcessor` to retain
+the previous Marker-based PDF processing.
 
 #### 2. Run the server
 
@@ -151,6 +155,39 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 **Errors**: `404` file or collection not found, `409` file already being processed, `422` file without a name, `503` job queue full.
 
 
+### 🚚 Move endpoint
+
+#### ➡️ `POST /v1/files/{fileId}/move`
+
+**Move an indexed file to another collection**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `fileId` | `str` (path) | ID of the file to move |
+| `targetCollectionName` | `str` (form) | Collection to move the file into |
+| `collectionName` | `str` (form, optional) | Collection the file is indexed in |
+- synchronous, copies the stored chunks and vectors as-is (no re-processing), so both collections must use the same embedding models
+- chunks are inserted into the target before being deleted from the source: the move is **not atomic**, an interruption can leave the file in both collections, never in neither
+- after a failed or interrupted move, retry the same request to finish it, or `DELETE` the file to cancel; if cancellation fails, retry `DELETE` to finish it
+- chunks keep their partition, created in the target if missing (Milvus Lite has no partitions)
+- the stored file (`uploads/{fileId}`) is not touched, file IDs are unique across all collections
+- reservations are process-local: run only one index API process for a database and upload directory, and do not modify those files or collections through another process during a move
+- preserve the adjacent `<upload-directory>.move-state` directory across restarts; it identifies unfinished moves
+
+**Response**:
+
+```json
+{
+  "fileId": "doc123",
+  "collectionName": "my_docs",
+  "targetCollectionName": "archive",
+  "chunks": 12
+}
+```
+
+**Errors**: `400` source and target are the same collection, `404` file or collection not found, `409` file already in the target collection or already being processed, `422` collections use different embedding models (or a collection's models can't be read), `500` internal error while moving the file.
+
+
 ### 🗑️ Delete endpoint
 
 #### ❌ `DELETE /v1/files/{fileId}`
@@ -162,6 +199,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 | `fileId` | `str` (path) | ID of the file to delete |
 | `collectionName` | `str` (query, optional) | Collection the file is indexed in |
 - deletes both local file and vector DB entry.
+- if the file has an unfinished move, deletes it from both the move's source and target (whichever still exist); if provided, `collectionName` must name one of those collections
 
 **Response**:
 
@@ -173,7 +211,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 }
 ```
 
-**Errors**: `404` file or collection not found, `409` file being processed (upload/update job or metadata patch), `500` internal error while deleting the file (vector DB or filesystem).
+**Errors**: `404` file or collection not found, `409` file being uploaded, updated, moved or having its metadata patched right now, `500` internal error while deleting the file (vector DB or filesystem).
 
 
 ### 📥 Download endpoint
@@ -244,7 +282,7 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/metadata?collectionName=my_
 - the patch is applied to every chunk of the file, embeddings are kept as is
 - the patch is a merge: a new key is added to every chunk, an existing key is updated, a key set to `null` is deleted from every chunk (deleting a missing key is a no-op)
 - values may be JSON arrays, objects or scalars with finite numbers; integers must be between `-2^63` and `2^64 - 1`, and `filename` must be a non-empty string or `null`
-- the file is locked while patched: `409` if an upload/update job or another patch is in flight, and an update or delete sent meanwhile gets `409` too
+- the file is locked while patched: `409` if an upload/update job or another patch is in flight, and an update or delete sent meanwhile gets `409` too; a file with an unfinished move gets `409` until the move is retried or the file deleted
 - a key that differs across the chunks (chunk-level) cannot be patched or deleted file-wide
 - `id`, `document_id`, `text`, the embeddings, `$meta`, `file_path`, `processed_at`, `processor_type` and `paragraph_positions` are protected
 - the chunks are rewritten in batches, a failure midway can leave the file partially patched: the patch is idempotent, send it again

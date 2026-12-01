@@ -73,6 +73,7 @@ class DispatcherConfig:
     scheduler_file: Optional[str] = None
     processor_config: Optional[Dict] = None
     processor_selection: Optional[Dict[str, str]] = None
+    enabled_processors: Optional[List[str]] = None
     process_batch_sizes: Optional[List[Dict[str, float]]] = None
     batch_multiplier: int = 1
     extract_images: bool = False
@@ -95,6 +96,7 @@ class DispatcherConfig:
             scheduler_file=config.get("scheduler_file"),
             processor_config=config.get("processor_config"),
             processor_selection=config.get("processor_selection"),
+            enabled_processors=config.get("enabled_processors"),
             process_batch_sizes=config.get("process_batch_sizes"),
             batch_multiplier=config.get("batch_multiplier", 1),
             extract_images=config.get("extract_images", False),
@@ -122,6 +124,7 @@ class DispatcherConfig:
             "output_path": self.output_path,
             "processor_config": self.processor_config,
             "processor_selection": self.processor_selection,
+            "enabled_processors": self.enabled_processors,
             "process_batch_sizes": self.process_batch_sizes,
             "batch_multiplier": self.batch_multiplier,
             "extract_images": self.extract_images,
@@ -209,7 +212,27 @@ class Dispatcher:
                 )
                 processor = AutoProcessor.from_file(file, preferred_processor_for_file)
 
-                if processor is None:
+                if (
+                    self.config.enabled_processors is not None
+                    and preferred_processor_for_file is None
+                    and (
+                        processor is None
+                        or processor.__name__ not in self.config.enabled_processors
+                    )
+                ):
+                    processor = next(
+                        (
+                            candidate
+                            for candidate in ProcessorRegistry.get_processors()
+                            if candidate.__name__ in self.config.enabled_processors
+                            and candidate.accepts(file)
+                        ),
+                        None,
+                    )
+                if processor is None or (
+                    self.config.enabled_processors is not None
+                    and processor.__name__ not in self.config.enabled_processors
+                ):
                     continue
 
                 logger.debug(
@@ -218,7 +241,11 @@ class Dispatcher:
                 processor_map[processor].append(file)
 
         url_processor = URLProcessor
-        processor_map[url_processor].extend(self.result.urls)
+        if (
+            self.config.enabled_processors is None
+            or url_processor.__name__ in self.config.enabled_processors
+        ):
+            processor_map[url_processor].extend(self.result.urls)
 
         self.intermediate_map = processor_map
 
@@ -233,7 +260,10 @@ class Dispatcher:
 
         instantiated_processors: Dict[Type[Processor], Processor] = {}
 
-        global_pool = _LazyPool(os.cpu_count() or 1)
+        # A pool runs one batch at a time, so workers beyond the largest batch
+        # would sit idle (e.g. a single-file API job would start one per core)
+        largest_batch = max((len(files) for _, files in task_lists), default=1)
+        global_pool = _LazyPool(max(1, min(os.cpu_count() or 1, largest_batch)))
 
         try:
             for processor_type, files in task_lists:

@@ -156,7 +156,7 @@ The project supports multiple file types and utilizes various AI-based tools for
 | **TXT**                               | [python built-in library](https://docs.python.org/3/library/functions.html#open)                                                 | N/A                                                                                                                         |
 | **EML**                               | [python built-in library](https://docs.python.org/3/library/email.html) | N/A                                                                                                                         |
 | **MP4, MOV, AVI, MKV, MP3, WAV, AAC** | [moviepy](https://pypi.org/project/moviepy/) for video frame extraction; [whisper-large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) for transcription | [whisper-tiny](https://huggingface.co/openai/whisper-tiny)                                                                  |
-| **PDF**                               | [marker-pdf](https://github.com/VikParuchuri/marker) for OCR and structured data extraction                                      | [PyMuPDF](https://github.com/pymupdf/PyMuPDF) for text and image extraction                                                 |
+| **PDF**                               | [PyMuPDF4LLM](https://github.com/pymupdf/pymupdf4llm) for structured Markdown and image extraction | PyMuPDF4LLM (same as normal mode) |
 | **HTML**                         | [markdownify](https://pypi.org/project/markdownify/) to convert HTML to MD; [requests](https://docs.python-requests.org/en/master/) for images | N/A
 ---
 
@@ -183,7 +183,12 @@ dispatcher_config:
 
 Each key is a file extension, including the leading dot, and each value is the processor class name.
 
-If no processor is specified for an extension, the first compatible processor is used.
+If no processor is specified for an extension, the first compatible non-opt-in processor is used. PDFs default to `PDFPyMuPDF4LLMProcessor` in both modes. Select `PDFProcessor` explicitly to use Marker in normal mode or the original PyMuPDF extractor in fast mode.
+
+Optionally set `dispatcher_config.enabled_processors` to a list of processor
+class names to restrict which files and URLs are processed. Omit it to allow all
+processors; an empty list disables all processing. Previous results for disabled
+processors are not reused.
 
 ⚠️ If the selected processor is not compatible with the file, the file is skipped.
 

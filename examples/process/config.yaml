@@ -11,6 +11,7 @@ dispatcher_config:
   process_batch_sizes:
     - URLProcessor: 40
     - DOCXProcessor: 100
+    - PDFPyMuPDF4LLMProcessor: 4000
     - PDFProcessor: 4000
     - MediaProcessor: 40
     - SpreadsheetProcessor: 100
@@ -38,5 +39,10 @@ dispatcher_config:
       - ORDER_BATCH_SIZE: 1
       - TABLE_REC_BATCH_SIZE: 1
 
+    PDFPyMuPDF4LLMProcessor:
+      - image_dpi: 300 # resolution figures are rendered at
+
   processor_selection:
-    ".pdf": PDFProcessor
+    # PDFPyMuPDF4LLMProcessor: default, extracts Markdown via pymupdf4llm.
+    # PDFProcessor: opt in to Marker (or PyMuPDF in fast mode).
+    ".pdf": PDFPyMuPDF4LLMProcessor

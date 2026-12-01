@@ -126,10 +126,11 @@ def build_process_config() -> str:
             "process_batch_sizes": [
                 {"URLProcessor": 40},
                 {"DOCXProcessor": 100},
+                {"PDFPyMuPDF4LLMProcessor": 4000},
                 {"PDFProcessor": 4000},
                 {"MediaProcessor": 40},
                 {"SpreadsheetProcessor": 100},
-                {"TXTProcessor": 100},
+                {"TextProcessor": 100},
                 {"PPTXProcessor": 100},
                 {"MarkdownProcessor": 100},
                 {"EMLProcessor": 100},
@@ -420,14 +421,15 @@ BUILDERS = {
 
 # Static list of processor class names — kept in sync with
 # src/mmore/process/processors/*.py. Used by the full-pipeline wizard so the
-# user can pick a subset rather than always shipping all 10.
+# user can pick a subset rather than always shipping all 11.
 _ALL_PROCESSORS: list[tuple[str, int]] = [
+    ("PDFPyMuPDF4LLMProcessor", 4000),
     ("PDFProcessor", 4000),
     ("DOCXProcessor", 100),
     ("PPTXProcessor", 100),
     ("MarkdownProcessor", 100),
     ("HTMLProcessor", 100),
-    ("TXTProcessor", 100),
+    ("TextProcessor", 100),
     ("EMLProcessor", 100),
     ("SpreadsheetProcessor", 100),
     ("MediaProcessor", 40),
@@ -478,9 +480,6 @@ def build_process_config_wizard() -> str:
             qmark=QMARK,
         )
     )
-    if not selected:
-        selected = names  # empty would mean a no-op pipeline; fall back to all
-
     customize = confirm("Customize batch sizes?", default=False)
     sizes: list[dict[str, int]] = []
     for name, default in _ALL_PROCESSORS:
@@ -516,8 +515,11 @@ def build_process_config_wizard() -> str:
             "scheduler_file": None,
             "process_batch_sizes": sizes,
             "processor_config": processor_config,
+            "enabled_processors": selected,
         },
     }
+    if "PDFProcessor" in selected and "PDFPyMuPDF4LLMProcessor" not in selected:
+        cfg["dispatcher_config"]["processor_selection"] = {".pdf": "PDFProcessor"}
     return _save("process", cfg)
 
 

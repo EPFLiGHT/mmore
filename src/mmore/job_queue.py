@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -123,12 +123,8 @@ class JobQueue:
         return job_id
 
     @contextmanager
-    def reserve(self, file_id: str):
-        """Hold file_id for synchronous work outside the queue (e.g. a metadata patch).
-
-        Raises DuplicateJobError if a job or another reservation holds it, and
-        new jobs for file_id are rejected until the block exits.
-        """
+    def reserve(self, file_id: str) -> Iterator[None]:
+        """Reserve a file for synchronous work, releasing it on exit."""
         with self._lock:
             if file_id in self._reserved:
                 raise DuplicateJobError(file_id)
