@@ -21,6 +21,7 @@ rag:
     reranker_type: qwen3
     # Describe the task of your corpus here, e.g. "Given a question on
     # international humanitarian law, judge whether the passage helps answer it"
+    # (examples/icrc/ pairs that instruction with a reranker fine-tuned on IHL questions)
     reranker_instruction: Given a web search query, retrieve relevant passages that answer the query
     reranker_max_length: 1024
     rerank_candidates: 50

@@ -1,0 +1,33 @@
+# RAG over an international humanitarian law (IHL) corpus (ICRC use case), on an
+# index built with examples/icrc/index_config.yaml. Needs a GPU.
+#
+# Retrieval: hybrid search returns 50 candidates; EPFLiGHT/Qwen3-Reranker-4B-IHL,
+# Qwen3-Reranker-4B fine-tuned on IHL questions, scores them and the best 5 go to
+# the LLM. The instruction must be the one the reranker was trained with.
+# On held-out real ICRC questions (full ICRC corpus, LLM-judged), nDCG@5 was 0.78
+# with this reranker against 0.74 for Qwen/Qwen3-Reranker-4B with the same
+# instruction, both with about 0.85 s of reranking per question on an H100.
+# EPFLiGHT/Qwen3-Reranker-0.6B-IHL is the lighter option (0.35 s, nDCG@5 0.73).
+rag:
+  llm:
+    llm_name: OpenMeditron/meditron3-8b
+    max_new_tokens: 1200
+  retriever:
+    db:
+      uri: ./icrc.db
+      name: 'my_db'
+    collection_name: icrc
+    hybrid_search_weight: 0.5
+    hybrid_ranker: rrf
+    k: 5
+    use_web: false
+    reranker_model_name: EPFLiGHT/Qwen3-Reranker-4B-IHL
+    reranker_type: qwen3
+    reranker_instruction: Given a question on international humanitarian law, judge whether the passage helps answer it
+    reranker_max_length: 1024
+    rerank_candidates: 50
+  system_prompt: "Use the following context to answer the questions.\n\nContext:\n{context}"
+mode: local
+mode_args:
+  input_file: examples/rag/queries.jsonl
+  output_file: examples/icrc/output.json
