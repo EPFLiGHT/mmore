@@ -171,3 +171,4 @@ def test_clean_text_preserves_markdown_whitespace_and_joiners():
 
     text = 'می‌روم 👩‍🔬\n\n```python\nprint("a  b")\n```\nline  \nnext'
     assert clean_text(text, keep_two_line_breaks=True) == text
+    assert clean_text("A\n  \nB\n\t\n\nC", keep_two_line_breaks=True) == "A\n\nB\n\nC"

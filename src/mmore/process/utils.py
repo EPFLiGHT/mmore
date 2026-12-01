@@ -67,6 +67,8 @@ def clean_text(
         lang="en",
     )
     if keep_two_line_breaks:
+        # Blank out whitespace-only lines, so they still separate paragraphs
+        cleaned = re.sub(r"(?m)^[ \t]+$", "", cleaned)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip("\n")
     return cleaned
 
