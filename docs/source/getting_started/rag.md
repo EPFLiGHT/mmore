@@ -138,6 +138,15 @@ Our RAG pipeline is built to take full advantage of [LangChain](https://python.l
 
 Our retriever is a LangChain [`BaseRetriever`](https://python.langchain.com/api_reference/core/retrievers/langchain_core.retrievers.BaseRetriever.html). If you want to create a custom retriever (e.g. GraphRetriever,...) you can simply make it inherit from this class and use it as described in our examples.
 
+#### Reranking
+
+After retrieval, a reranker reorders the chunks (`reranker_model_name` in the retriever config, `BAAI/bge-reranker-base` by default). Two settings change what it does:
+
+- `rerank_candidates`: the retriever fetches this many chunks and the reranker keeps the best `k` (for example 50 candidates and `k: 5`). Without it, the reranker only reorders the `k` retrieved chunks, so it cannot bring in a better chunk ranked lower.
+- `reranker_type: qwen3`: for [Qwen3-Reranker](https://huggingface.co/Qwen/Qwen3-Reranker-4B) models, which score each chunk as the probability of "yes" given a task description, `reranker_instruction` (one sentence describing your corpus and questions). `reranker_max_length` caps the prompt length in tokens.
+
+Dense models also accept a `query_instruction` and a `dtype` in the index config, for embedding models trained with a task description such as Qwen3-Embedding. See [`examples/index/qwen3/config.yaml`](https://github.com/EPFLiGHT/mmore/blob/main/examples/index/qwen3/config.yaml) and [`examples/rag/qwen3/config.yaml`](https://github.com/EPFLiGHT/mmore/blob/main/examples/rag/qwen3/config.yaml).
+
 #### WebRAG 
 Within the `rag` pipeline, web search is currently configured through the retriever settings in local / file-based workflows.
 
