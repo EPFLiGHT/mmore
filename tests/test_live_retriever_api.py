@@ -1528,7 +1528,6 @@ def test_move_retries_after_partial_copy(indexer_client, milvus_indexer):
     assert calls == 2
     assert rows(_COLLECTION) == original_rows
     assert len(rows(_OTHER_COLLECTION)) == 256
-    assert tc.delete(f"/v1/files/{file_id}").status_code == 409
     assert (
         tc.put(
             f"/v1/files/{file_id}",
@@ -1638,3 +1637,39 @@ def test_delete_file_while_job_in_flight_returns_409(indexer_client):
 
     assert response.status_code == 409
     assert Path(upload_dir, file_id).exists()
+
+
+def test_delete_cancels_unfinished_move_to_dropped_collection(
+    indexer_client, milvus_indexer
+):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-cancel-doc"
+    target = "move_cancel_target"
+    client = milvus_indexer.client
+    file_path = Path(upload_dir) / file_id
+    file_path.write_bytes(b"original")
+    milvus_indexer.index_documents(
+        [_fake_doc(str(file_path), document_id=file_id)], collection_name=_COLLECTION
+    )
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / "seed"), document_id="seed")],
+        collection_name=target,
+    )
+
+    with patch.object(client, "insert", side_effect=RuntimeError("copy failure")):
+        response = tc.post(
+            f"/v1/files/{file_id}/move", data={"targetCollectionName": target}
+        )
+    assert response.status_code == 500
+    client.drop_collection(target)
+    # The move can never finish now
+    retry = tc.post(f"/v1/files/{file_id}/move", data={"targetCollectionName": target})
+    assert retry.status_code == 404
+
+    response = tc.delete(f"/v1/files/{file_id}")
+
+    assert response.status_code == 200
+    assert not _rows(milvus_indexer, _COLLECTION, file_id)
+    assert not file_path.exists()
+    # The file id is free again
+    assert tc.delete(f"/v1/files/{file_id}").status_code == 404

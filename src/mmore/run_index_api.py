@@ -518,13 +518,32 @@ def make_router(config_path: str) -> APIRouter:
 
         """
         try:
-            collection_name = _existing_collection(collectionName)
-
             # Hold the file id so a concurrent upload/update/move can't race us
             with jobs.reserve(fileId):
-                _check_no_pending_move(fileId)
-                # Check if file exists
                 file_storage_path = FilePath(UPLOAD_DIR) / fileId
+                file_filter = f"document_id == {json.dumps(fileId)}"
+                state_path = _move_state_path(fileId)
+                if state_path.exists():
+                    # Cancel the unfinished move: wipe the file from both sides,
+                    # even if one was dropped. State goes last so a crash here
+                    # leaves the cancel retryable.
+                    state = json.loads(state_path.read_text())
+                    for name in (state["source"], state["target"]):
+                        if milvus_client.has_collection(name):
+                            milvus_client.delete(
+                                collection_name=name, filter=file_filter
+                            )
+                            milvus_client.flush(name)
+                    file_storage_path.unlink(missing_ok=True)
+                    state_path.unlink()
+                    return {
+                        "status": "success",
+                        "message": "Unfinished move cancelled, file deleted",
+                        "fileId": fileId,
+                    }
+
+                collection_name = _existing_collection(collectionName)
+                # Check if file exists
                 if not file_storage_path.exists():
                     raise HTTPException(
                         status_code=404, detail=f"File with ID {fileId} not found"
@@ -533,8 +552,7 @@ def make_router(config_path: str) -> APIRouter:
 
                 # Delete from vector database first. Ensure that a failure keeps the local copy
                 delete_result = milvus_client.delete(
-                    collection_name=collection_name,
-                    filter=f"document_id == {json.dumps(fileId)}",
+                    collection_name=collection_name, filter=file_filter
                 )
                 logger.info(f"Deleted document from vector DB: {delete_result}")
 

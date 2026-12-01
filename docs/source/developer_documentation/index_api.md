@@ -164,7 +164,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 | `collectionName` | `str` (form, optional) | Collection the file is indexed in |
 - synchronous, copies the stored chunks and vectors as-is (no re-processing), so both collections must use the same embedding models
 - chunks are inserted into the target before being deleted from the source: the move is **not atomic**, an interruption can leave the file in both collections, never in neither
-- after a failed or interrupted move, retry the same request to finish it; other changes to that file are blocked until the retry succeeds
+- after a failed or interrupted move, retry the same request to finish it, or `DELETE` the file to cancel; other changes to that file are blocked until then
 - chunks keep their partition, created in the target if missing (Milvus Lite has no partitions)
 - the stored file (`uploads/{fileId}`) is not touched, file IDs are unique across all collections
 - reservations are process-local: run only one index API process for a database and upload directory, and do not modify those files or collections through another process during a move
@@ -195,6 +195,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 | `fileId` | `str` (path) | ID of the file to delete |
 | `collectionName` | `str` (query, optional) | Collection the file is indexed in |
 - deletes both local file and vector DB entry.
+- if the file has an unfinished move, deletes it from both the move's source and target (whichever still exist) and ignores `collectionName`
 
 **Response**:
 
@@ -206,7 +207,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 }
 ```
 
-**Errors**: `404` file or collection not found, `409` file being uploaded, updated or moved, `500` internal error while deleting the file (vector DB or filesystem).
+**Errors**: `404` file or collection not found, `409` file being uploaded, updated or moved right now, `500` internal error while deleting the file (vector DB or filesystem).
 
 
 ### 📥 Download endpoint
