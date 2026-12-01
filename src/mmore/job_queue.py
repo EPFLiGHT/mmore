@@ -124,18 +124,7 @@ class JobQueue:
 
     @contextmanager
     def reserve(self, file_id: str) -> Iterator[None]:
-        """Hold file_id for synchronous work outside the queue (e.g. a move).
-
-        Example (moving a file to another collection)::
-
-            with jobs.reserve(file_id):
-                # file_id is held: a concurrent submit (upload, update) or
-                # reserve (delete, move) of the same file gets
-                # DuplicateJobError instead of racing the move.
-                copy_chunks(source, target)
-                delete_chunks(source)
-            # Released here, even if copy_chunks or delete_chunks raised.
-        """
+        """Reserve a file for synchronous work, releasing it on exit."""
         with self._lock:
             if file_id in self._reserved:
                 raise DuplicateJobError(file_id)

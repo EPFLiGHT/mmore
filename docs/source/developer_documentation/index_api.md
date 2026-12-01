@@ -164,9 +164,11 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 | `collectionName` | `str` (form, optional) | Collection the file is indexed in |
 - synchronous, copies the stored chunks and vectors as-is (no re-processing), so both collections must use the same embedding models
 - chunks are inserted into the target before being deleted from the source: the move is **not atomic**, an interruption can leave the file in both collections, never in neither
-- if copying fails, the chunks already copied are removed from the target so the move can be retried
+- after a failed or interrupted move, retry the same request to finish it; other changes to that file are blocked until the retry succeeds
 - chunks keep their partition, created in the target if missing (Milvus Lite has no partitions)
 - the stored file (`uploads/{fileId}`) is not touched, file IDs are unique across all collections
+- reservations are process-local: run only one index API process for a database and upload directory, and do not modify those files or collections through another process during a move
+- preserve the adjacent `<upload-directory>.move-state` directory across restarts; it identifies unfinished moves
 
 **Response**:
 
@@ -290,4 +292,3 @@ the collection, not the `jobId`.
 - [Indexing](../getting_started/indexing.md)
 - [Process](../getting_started/process.md)
 - [RAG](../getting_started/rag.md)
-
