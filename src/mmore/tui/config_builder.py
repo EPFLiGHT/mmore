@@ -130,7 +130,7 @@ def build_process_config() -> str:
                 {"PDFProcessor": 4000},
                 {"MediaProcessor": 40},
                 {"SpreadsheetProcessor": 100},
-                {"TXTProcessor": 100},
+                {"TextProcessor": 100},
                 {"PPTXProcessor": 100},
                 {"MarkdownProcessor": 100},
                 {"EMLProcessor": 100},
@@ -429,7 +429,7 @@ _ALL_PROCESSORS: list[tuple[str, int]] = [
     ("PPTXProcessor", 100),
     ("MarkdownProcessor", 100),
     ("HTMLProcessor", 100),
-    ("TXTProcessor", 100),
+    ("TextProcessor", 100),
     ("EMLProcessor", 100),
     ("SpreadsheetProcessor", 100),
     ("MediaProcessor", 40),
@@ -480,9 +480,6 @@ def build_process_config_wizard() -> str:
             qmark=QMARK,
         )
     )
-    if not selected:
-        selected = names  # empty would mean a no-op pipeline; fall back to all
-
     customize = confirm("Customize batch sizes?", default=False)
     sizes: list[dict[str, int]] = []
     for name, default in _ALL_PROCESSORS:
@@ -518,6 +515,7 @@ def build_process_config_wizard() -> str:
             "scheduler_file": None,
             "process_batch_sizes": sizes,
             "processor_config": processor_config,
+            "enabled_processors": selected,
         },
     }
     if "PDFProcessor" in selected and "PDFPyMuPDF4LLMProcessor" not in selected:

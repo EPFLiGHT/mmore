@@ -147,6 +147,23 @@ def process(config_file: str):
     crawl_time = crawl_end_time - crawl_start_time
     logger.debug(f"Crawled {len(crawl_result)} files in {crawl_time:.4f}s")
 
+    selected_processors = None
+    if config.dispatcher_config.enabled_processors is not None:
+        dispatcher = Dispatcher(result=crawl_result, config=config.dispatcher_config)
+        dispatcher._bucket_files()
+        selected_processors = {
+            file.file_path: processor.__name__
+            for processor, files in dispatcher.intermediate_map.items()
+            for file in files
+        }
+        crawl_result.file_paths = {
+            root: [file for file in files if file.file_path in selected_processors]
+            for root, files in crawl_result.file_paths.items()
+        }
+        crawl_result.urls = [
+            url for url in crawl_result.urls if url.file_path in selected_processors
+        ]
+
     # Collect all crawled file paths and urls (excluding this way deleted files)
     all_crawled_paths = {
         fd.file_path
@@ -163,7 +180,10 @@ def process(config_file: str):
         previous = load_previous_process_results(config.previous_results)
 
         for fp in all_crawled_paths:
-            if is_reusable_process(fp, previous):
+            if is_reusable_process(fp, previous) and (
+                selected_processors is None
+                or previous[fp].metadata.processor_type == selected_processors[fp]
+            ):
                 reusable_paths.add(fp)
 
         reused_samples = [previous[fp] for fp in sorted(reusable_paths)]
@@ -195,7 +215,7 @@ def process(config_file: str):
 
     if not dispatched and not reused_samples:
         logger.warning("⚠️ Found no file to process")
-        if previous is None:
+        if previous is None and selected_processors is None:
             return
 
     dispatch_time = 0.0

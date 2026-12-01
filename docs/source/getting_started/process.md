@@ -185,6 +185,11 @@ Each key is a file extension, including the leading dot, and each value is the p
 
 If no processor is specified for an extension, the first compatible non-opt-in processor is used. PDFs default to `PDFPyMuPDF4LLMProcessor` in both modes. Select `PDFProcessor` explicitly to use Marker in normal mode or the original PyMuPDF extractor in fast mode.
 
+Optionally set `dispatcher_config.enabled_processors` to a list of processor
+class names to restrict which files and URLs are processed. Omit it to allow all
+processors; an empty list disables all processing. Previous results for disabled
+processors are not reused.
+
 ⚠️ If the selected processor is not compatible with the file, the file is skipped.
 
 ### Failure Handling

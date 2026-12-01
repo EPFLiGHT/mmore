@@ -7,7 +7,6 @@ cleaning, splitting, and aggregation.
 import json
 import logging
 import os
-import re
 from typing import List
 
 import numpy as np
@@ -67,7 +66,7 @@ def clean_text(
         lang="en",
     )
     if keep_two_line_breaks:
-        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip("\n")
+        cleaned = cleaned.strip("\n")
     return cleaned
 
 

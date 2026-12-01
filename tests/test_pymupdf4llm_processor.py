@@ -171,3 +171,10 @@ def test_clean_text_preserves_markdown_whitespace_and_joiners():
 
     text = 'می‌روم 👩‍🔬\n\n```python\nprint("a  b")\n```\nline  \nnext'
     assert clean_text(text, keep_two_line_breaks=True) == text
+
+
+def test_clean_text_preserves_blank_lines_in_fenced_code():
+    from mmore.process.utils import clean_text
+
+    text = '```python\nmessage = """first\n\n\nlast"""\n```'
+    assert clean_text(text, keep_two_line_breaks=True) == text

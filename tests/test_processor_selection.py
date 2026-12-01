@@ -217,6 +217,32 @@ def test_opt_in_processor_is_skipped_whatever_the_registry_order(monkeypatch):
     )
 
 
+def test_enabled_marker_is_selected_when_default_is_disabled(monkeypatch, tmp_path):
+    from mmore.process.processors.pdf_processor import PDFProcessor
+    from mmore.process.processors.pdf_pymupdf4llm_processor import (
+        PDFPyMuPDF4LLMProcessor,
+    )
+
+    monkeypatch.setattr(
+        ProcessorRegistry,
+        "_registry",
+        [PDFProcessor, PDFPyMuPDF4LLMProcessor, URLProcessor],
+    )
+    pdf_file = make_file_descriptor("test.pdf", ".pdf")
+    result = DispatcherReadyResult(urls=[], file_paths={"local": [pdf_file]})
+    dispatcher = Dispatcher(
+        result,
+        DispatcherConfig(
+            output_path=str(tmp_path), enabled_processors=["PDFProcessor"]
+        ),
+    )
+
+    dispatcher._bucket_files()
+
+    assert dispatcher.intermediate_map[PDFProcessor] == [pdf_file]
+    assert dispatcher.intermediate_map[PDFPyMuPDF4LLMProcessor] == []
+
+
 @pytest.mark.parametrize("pdf_processor", ["PDFPyMuPDF4LLMProcessor", "PDFProcessor"])
 def test_api_processing_respects_pdf_processor(monkeypatch, tmp_path, pdf_processor):
     from mmore.process.crawler import Crawler

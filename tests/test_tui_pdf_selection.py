@@ -11,6 +11,8 @@ from mmore.tui import config_builder
         (["PDFProcessor"], {".pdf": "PDFProcessor"}),
         (["PDFPyMuPDF4LLMProcessor"], None),
         (["PDFProcessor", "PDFPyMuPDF4LLMProcessor"], None),
+        (["DOCXProcessor"], None),
+        ([], None),
     ],
 )
 def test_pdf_processor_choice(monkeypatch, tmp_path, selected, expected):
@@ -28,3 +30,4 @@ def test_pdf_processor_choice(monkeypatch, tmp_path, selected, expected):
     config_builder.build_process_config_wizard()
 
     assert saved["dispatcher_config"].get("processor_selection") == expected
+    assert saved["dispatcher_config"]["enabled_processors"] == selected
