@@ -129,8 +129,9 @@ class JobQueue:
         Example (moving a file to another collection)::
 
             with jobs.reserve(file_id):
-                # file_id is held: a concurrent upload or delete of the same
-                # file gets DuplicateJobError instead of racing the move.
+                # file_id is held: a concurrent submit (upload, update) or
+                # reserve (delete, move) of the same file gets
+                # DuplicateJobError instead of racing the move.
                 copy_chunks(source, target)
                 delete_chunks(source)
             # Released here, even if copy_chunks or delete_chunks raised.

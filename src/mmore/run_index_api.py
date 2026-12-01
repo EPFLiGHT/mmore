@@ -482,29 +482,37 @@ def make_router(config_path: str) -> APIRouter:
         try:
             collection_name = _existing_collection(collectionName)
 
-            # Check if file exists
-            file_storage_path = FilePath(UPLOAD_DIR) / fileId
-            if not file_storage_path.exists():
-                raise HTTPException(
-                    status_code=404, detail=f"File with ID {fileId} not found"
+            # Hold the file id so a concurrent upload/update/move can't race us
+            with jobs.reserve(fileId):
+                # Check if file exists
+                file_storage_path = FilePath(UPLOAD_DIR) / fileId
+                if not file_storage_path.exists():
+                    raise HTTPException(
+                        status_code=404, detail=f"File with ID {fileId} not found"
+                    )
+                _existing_indexed_file(fileId, collection_name)
+
+                # Delete from vector database first. Ensure that a failure keeps the local copy
+                delete_result = milvus_client.delete(
+                    collection_name=collection_name,
+                    filter=f"document_id == {json.dumps(fileId)}",
                 )
-            _existing_indexed_file(fileId, collection_name)
+                logger.info(f"Deleted document from vector DB: {delete_result}")
 
-            # Delete from vector database first. Ensure that a failure keeps the local copy
-            delete_result = milvus_client.delete(
-                collection_name=collection_name,
-                filter=f"document_id == {json.dumps(fileId)}",
-            )
-            logger.info(f"Deleted document from vector DB: {delete_result}")
-
-            # Delete the physical file
-            os.remove(file_storage_path)
+                # Delete the physical file
+                os.remove(file_storage_path)
 
             return {
                 "status": "success",
                 "message": "File successfully deleted",
                 "fileId": fileId,
             }
+
+        except DuplicateJobError:
+            raise HTTPException(
+                status_code=409,
+                detail=f"File with ID {fileId} is already being processed",
+            )
 
         except HTTPException as e:
             raise e
@@ -584,30 +592,63 @@ def make_router(config_path: str) -> APIRouter:
                         f"collection {target}",
                     )
                 for index_name in ("dense_embedding", "sparse_embedding"):
-                    if get_model_from_index(
-                        milvus_client, index_name, source
-                    ) != get_model_from_index(milvus_client, index_name, target):
+                    try:
+                        same_model = get_model_from_index(
+                            milvus_client, index_name, source
+                        ) == get_model_from_index(milvus_client, index_name, target)
+                    except Exception as e:
+                        # e.g. a collection not created by the Indexer
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"Cannot read the {index_name} model of "
+                            f"{source} or {target}: {e}",
+                        )
+                    if not same_model:
                         raise HTTPException(
                             status_code=422,
                             detail=f"Collections {source} and {target} use "
                             f"different {index_name} models",
                         )
 
-                # Stream the rows (vectors and dynamic metadata included)
-                chunks = 0
-                iterator = milvus_client.query_iterator(
-                    collection_name=source,
-                    filter=file_filter,
-                    output_fields=["*"],
-                    batch_size=256,
-                )
+                # Stream the rows (vectors and dynamic metadata included),
+                # partition by partition so each chunk keeps its partition
                 try:
-                    while batch := iterator.next():
-                        milvus_client.insert(collection_name=target, data=batch)
-                        chunks += len(batch)
-                finally:
-                    iterator.close()
-                milvus_client.flush(target)
+                    partitions: list[Optional[str]] = list(
+                        milvus_client.list_partitions(source)
+                    )
+                except Exception:
+                    partitions = [None]  # Milvus Lite has no partitions
+                chunks = 0
+                try:
+                    for partition in partitions:
+                        if partition and not milvus_client.has_partition(
+                            target, partition
+                        ):
+                            milvus_client.create_partition(target, partition)
+                        iterator = milvus_client.query_iterator(
+                            collection_name=source,
+                            filter=file_filter,
+                            output_fields=["*"],
+                            batch_size=256,
+                            partition_names=[partition] if partition else None,
+                        )
+                        try:
+                            while batch := iterator.next():
+                                milvus_client.insert(
+                                    collection_name=target,
+                                    data=batch,
+                                    partition_name=partition or "",
+                                )
+                                chunks += len(batch)
+                        finally:
+                            iterator.close()
+                    milvus_client.flush(target)
+                except Exception:
+                    # Undo the partial copy so the move can be retried. The
+                    # target had no row of this file before (checked above).
+                    milvus_client.delete(collection_name=target, filter=file_filter)
+                    milvus_client.flush(target)
+                    raise
 
                 milvus_client.delete(collection_name=source, filter=file_filter)
                 milvus_client.flush(source)

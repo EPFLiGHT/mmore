@@ -164,6 +164,8 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 | `collectionName` | `str` (form, optional) | Collection the file is indexed in |
 - synchronous, copies the stored chunks and vectors as-is (no re-processing), so both collections must use the same embedding models
 - chunks are inserted into the target before being deleted from the source: the move is **not atomic**, an interruption can leave the file in both collections, never in neither
+- if copying fails, the chunks already copied are removed from the target so the move can be retried
+- chunks keep their partition, created in the target if missing (Milvus Lite has no partitions)
 - the stored file (`uploads/{fileId}`) is not touched, file IDs are unique across all collections
 
 **Response**:
@@ -177,7 +179,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 }
 ```
 
-**Errors**: `400` source and target are the same collection, `404` file or collection not found, `409` file already in the target collection or already being processed, `422` collections use different embedding models, `500` internal error while moving the file.
+**Errors**: `400` source and target are the same collection, `404` file or collection not found, `409` file already in the target collection or already being processed, `422` collections use different embedding models (or a collection's models can't be read), `500` internal error while moving the file.
 
 
 ### 🗑️ Delete endpoint
@@ -202,7 +204,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 }
 ```
 
-**Errors**: `404` file or collection not found, `500` internal error while deleting the file (vector DB or filesystem).
+**Errors**: `404` file or collection not found, `409` file being uploaded, updated or moved, `500` internal error while deleting the file (vector DB or filesystem).
 
 
 ### 📥 Download endpoint
