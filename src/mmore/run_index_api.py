@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import multiprocessing
@@ -9,7 +10,9 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path as FilePath
 from typing import Callable, List, Optional
+from urllib.parse import urlparse
 
+import grpc
 import torch
 import uvicorn
 from fastapi import (
@@ -34,6 +37,7 @@ logging.basicConfig(
 
 from mmore.profiler import enable_profiling_from_env
 
+from .index.indexer import get_model_from_index
 from .job_queue import DuplicateJobError, Job, JobQueue, QueueFullError
 from .process.processors import register_all_processors
 from .rag.retriever import RetrieverConfig
@@ -148,6 +152,7 @@ def make_router(config_path: str) -> APIRouter:
             filter=f"document_id == {json.dumps(file_id)}",
             output_fields=output_fields or ["document_id"],
             limit=1,
+            consistency_level="Strong",
         )
         if not rows:
             raise HTTPException(
@@ -155,6 +160,31 @@ def make_router(config_path: str) -> APIRouter:
                 detail=f"File with ID {file_id} not found in collection {collection_name}",
             )
         return rows[0]
+
+    def _move_state_path(file_id: str) -> FilePath:
+        return (
+            FilePath(f"{UPLOAD_DIR}.move-state")
+            / hashlib.sha256(file_id.encode()).hexdigest()
+        )
+
+    def _check_no_pending_move(file_id: str) -> None:
+        if _move_state_path(file_id).exists():
+            raise HTTPException(
+                status_code=409,
+                detail=f"File with ID {file_id} has an unfinished move; retry it first",
+            )
+
+    def _save_move_state(path: FilePath, state: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+            try:
+                json.dump(state, f)
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(f.name, path)
+            finally:
+                if os.path.exists(f.name):
+                    os.unlink(f.name)
 
     def _stage_upload(file: UploadFile, filename: str) -> tuple[str, str]:
         """Save the uploaded bytes now, while the request is alive.
@@ -183,6 +213,9 @@ def make_router(config_path: str) -> APIRouter:
 
         def ingest(device: str) -> dict:
             try:
+                _check_no_pending_move(file_id)
+                if replace:
+                    _existing_indexed_file(file_id, collection_name)
                 # Processing runs in the device's subprocess
                 documents = _process_files(
                     process_pools[device],
@@ -268,6 +301,7 @@ def make_router(config_path: str) -> APIRouter:
             )
         # Indexing creates the collection if it does not exist yet
         collection_name = collectionName or COLLECTION_NAME
+        _check_no_pending_move(fileId)
         if (FilePath(UPLOAD_DIR) / fileId).exists():
             raise HTTPException(
                 status_code=409, detail=f"File with ID {fileId} already exists"
@@ -354,6 +388,10 @@ def make_router(config_path: str) -> APIRouter:
                 await file.close()
                 results.append({"fileId": file_id, "error": "missing filename"})
                 continue
+            if _move_state_path(file_id).exists():
+                await file.close()
+                results.append({"fileId": file_id, "error": "unfinished move"})
+                continue
             if (FilePath(UPLOAD_DIR) / file_id).exists():
                 await file.close()
                 results.append({"fileId": file_id, "error": "already exists"})
@@ -417,6 +455,7 @@ def make_router(config_path: str) -> APIRouter:
         processing succeeds, so a failure leaves the existing document intact.
         """
         collection_name = _existing_collection(collectionName)
+        _check_no_pending_move(fileId)
         if not (FilePath(UPLOAD_DIR) / fileId).exists():
             raise HTTPException(
                 status_code=404, detail=f"File with ID {fileId} not found"
@@ -469,6 +508,7 @@ def make_router(config_path: str) -> APIRouter:
                 },
             },
             404: {"description": "File or collection not found"},
+            409: {"description": "File is already being processed"},
             500: {"description": "Internal error while deleting the file"},
         },
     )
@@ -485,25 +525,57 @@ def make_router(config_path: str) -> APIRouter:
 
         """
         try:
-            collection_name = _existing_collection(collectionName)
+            # Hold the file id so a concurrent upload/update/move can't race us
+            with jobs.reserve(fileId):
+                file_storage_path = FilePath(UPLOAD_DIR) / fileId
+                file_filter = f"document_id == {json.dumps(fileId)}"
+                state_path = _move_state_path(fileId)
+                if state_path.exists():
+                    # Cancel the unfinished move: wipe the file from both sides,
+                    # even if one was dropped. State goes last so a crash here
+                    # leaves the cancel retryable.
+                    state = json.loads(state_path.read_text())
+                    if collectionName is not None and collectionName not in (
+                        state["source"],
+                        state["target"],
+                    ):
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"File with ID {fileId} not found in collection {collectionName}",
+                        )
+                    if not state.get("deleting"):
+                        state["deleting"] = True
+                        _save_move_state(state_path, state)
+                    for name in (state["source"], state["target"]):
+                        if milvus_client.has_collection(name):
+                            milvus_client.delete(
+                                collection_name=name, filter=file_filter
+                            )
+                            milvus_client.flush(name)
+                    file_storage_path.unlink(missing_ok=True)
+                    state_path.unlink()
+                    return {
+                        "status": "success",
+                        "message": "Unfinished move cancelled, file deleted",
+                        "fileId": fileId,
+                    }
 
-            # Check if file exists
-            file_storage_path = FilePath(UPLOAD_DIR) / fileId
-            if not file_storage_path.exists():
-                raise HTTPException(
-                    status_code=404, detail=f"File with ID {fileId} not found"
+                collection_name = _existing_collection(collectionName)
+                # Check if file exists
+                if not file_storage_path.exists():
+                    raise HTTPException(
+                        status_code=404, detail=f"File with ID {fileId} not found"
+                    )
+                _existing_indexed_file(fileId, collection_name)
+
+                # Delete from vector database first. Ensure that a failure keeps the local copy
+                delete_result = milvus_client.delete(
+                    collection_name=collection_name, filter=file_filter
                 )
-            _existing_indexed_file(fileId, collection_name)
+                logger.info(f"Deleted document from vector DB: {delete_result}")
 
-            # Delete from vector database first. Ensure that a failure keeps the local copy
-            delete_result = milvus_client.delete(
-                collection_name=collection_name,
-                filter=f"document_id == {json.dumps(fileId)}",
-            )
-            logger.info(f"Deleted document from vector DB: {delete_result}")
-
-            # Delete the physical file
-            os.remove(file_storage_path)
+                # Delete the physical file
+                os.remove(file_storage_path)
 
             return {
                 "status": "success",
@@ -511,12 +583,204 @@ def make_router(config_path: str) -> APIRouter:
                 "fileId": fileId,
             }
 
+        except DuplicateJobError:
+            raise HTTPException(
+                status_code=409,
+                detail=f"File with ID {fileId} is already being processed",
+            )
+
         except HTTPException as e:
             raise e
 
         except Exception as e:
             logger.error(f"Error deleting file: {str(e)}", exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))
+
+    @router.post(
+        "/v1/files/{fileId}/move",
+        tags=["File Operations"],
+        summary="Move an indexed file to another collection",
+        responses={
+            200: {
+                "description": "File moved",
+                "content": {
+                    "application/json": {
+                        "example": {
+                            "fileId": "doc123",
+                            "collectionName": "my_docs",
+                            "targetCollectionName": "archive",
+                            "chunks": 12,
+                        }
+                    }
+                },
+            },
+            400: {"description": "Source and target collections are the same"},
+            404: {"description": "File or collection not found"},
+            409: {
+                "description": "File already in the target collection or "
+                "already being processed"
+            },
+            422: {"description": "Collections use different embedding models"},
+            500: {"description": "Internal error while moving the file"},
+        },
+    )
+    def move_file(
+        fileId: str = Path(..., description="ID of the file to move"),
+        targetCollectionName: str = Form(
+            ..., description="Collection to move the file into"
+        ),
+        collectionName: Optional[str] = Form(
+            None,
+            description="Collection the file is indexed in (defaults to the "
+            "configured collection)",
+        ),
+    ):
+        """
+        Move the chunks of a file to another collection without re-processing.
+
+        The stored vectors are copied as-is, so both collections must use the
+        same embedding models. Chunks are inserted into the target before being
+        deleted from the source: an interruption can leave the file in both
+        collections, never in neither. The move is not atomic.
+        """
+        source = _existing_collection(collectionName)
+        target = _existing_collection(targetCollectionName)
+        if source == target:
+            raise HTTPException(
+                status_code=400,
+                detail="Source and target collections must be different",
+            )
+
+        try:
+            with jobs.reserve(fileId):
+                file_filter = f"document_id == {json.dumps(fileId)}"
+                state_path = _move_state_path(fileId)
+                if state_path.exists():
+                    state = json.loads(state_path.read_text())
+                    if state.get("deleting"):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"File with ID {fileId} is being deleted; retry DELETE",
+                        )
+                    if state["source"] != source or state["target"] != target:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"File with ID {fileId} has an unfinished move "
+                            f"from {state['source']} to {state['target']}",
+                        )
+                else:
+                    _existing_indexed_file(fileId, source)
+                    if milvus_client.query(
+                        collection_name=target,
+                        filter=file_filter,
+                        output_fields=["document_id"],
+                        limit=1,
+                        consistency_level="Strong",
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"File with ID {fileId} already exists in "
+                            f"collection {target}",
+                        )
+                    state = {"source": source, "target": target, "chunks": None}
+                for index_name in ("dense_embedding", "sparse_embedding"):
+                    try:
+                        same_model = get_model_from_index(
+                            milvus_client, index_name, source
+                        ) == get_model_from_index(milvus_client, index_name, target)
+                    except KeyError as e:
+                        # e.g. a collection not created by the Indexer
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"Cannot read the {index_name} model of "
+                            f"{source} or {target}: {e}",
+                        )
+                    if not same_model:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"Collections {source} and {target} use "
+                            f"different {index_name} models",
+                        )
+
+                if state["chunks"] is None:
+                    _existing_indexed_file(fileId, source)
+                    if state_path.exists():
+                        milvus_client.delete(collection_name=target, filter=file_filter)
+                        milvus_client.flush(target)
+                    else:
+                        _save_move_state(state_path, state)
+
+                    if urlparse(MILVUS_URI).scheme.lower() not in (
+                        "unix",
+                        "http",
+                        "https",
+                        "tcp",
+                        "grpc",
+                    ):
+                        partitions: list[Optional[str]] = [None]
+                    else:
+                        try:
+                            partitions = list(milvus_client.list_partitions(source))
+                        except grpc.RpcError as e:
+                            if e.code() != grpc.StatusCode.UNIMPLEMENTED:
+                                raise
+                            partitions = [None]
+                    chunks = 0
+                    for partition in partitions:
+                        if partition and not milvus_client.has_partition(
+                            target, partition
+                        ):
+                            milvus_client.create_partition(target, partition)
+                        iterator = milvus_client.query_iterator(
+                            collection_name=source,
+                            filter=file_filter,
+                            output_fields=["*"],
+                            batch_size=256,
+                            partition_names=[partition] if partition else None,
+                            consistency_level="Strong",
+                        )
+                        try:
+                            while batch := iterator.next():
+                                result = milvus_client.insert(
+                                    collection_name=target,
+                                    data=batch,
+                                    partition_name=partition or "",
+                                )
+                                if result["insert_count"] != len(batch):
+                                    raise RuntimeError(
+                                        "Incomplete move batch insertion"
+                                    )
+                                chunks += len(batch)
+                        finally:
+                            iterator.close()
+                    if not chunks:
+                        raise RuntimeError("Move found no source chunks")
+                    milvus_client.flush(target)
+                    state["chunks"] = chunks
+                    _save_move_state(state_path, state)
+
+                chunks = state["chunks"]
+                milvus_client.delete(collection_name=source, filter=file_filter)
+                milvus_client.flush(source)
+                state_path.unlink()
+        except DuplicateJobError:
+            raise HTTPException(
+                status_code=409,
+                detail=f"File with ID {fileId} is already being processed",
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error moving file: {str(e)}", exc_info=True)
+            raise HTTPException(status_code=500, detail=str(e))
+
+        logger.info(f"Moved {chunks} chunk(s) of {fileId} from {source} to {target}")
+        return {
+            "fileId": fileId,
+            "collectionName": source,
+            "targetCollectionName": target,
+            "chunks": chunks,
+        }
 
     @router.get(
         "/v1/files/{fileId}",

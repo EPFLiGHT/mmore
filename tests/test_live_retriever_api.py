@@ -5,6 +5,7 @@ Integration tests for the live retrieval API using a Milvus DB:
 """
 
 import json
+import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -1304,3 +1305,487 @@ def test_update_file_in_wrong_collection_returns_404(indexer_client):
     assert Path(upload_dir, "other-guarded-doc").read_bytes() == (
         b"Other collection content."
     )
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/files/{fileId}/move
+# ---------------------------------------------------------------------------
+
+
+def _rows(milvus_indexer, collection: str, file_id: str) -> list[dict]:
+    return milvus_indexer.client.query(
+        collection_name=collection,
+        filter=f'document_id == "{file_id}"',
+        output_fields=["text"],
+    )
+
+
+def test_move_file_to_other_collection(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-doc"
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)],
+        collection_name=_COLLECTION,
+    )
+
+    response = tc.post(
+        f"/v1/files/{file_id}/move",
+        data={"targetCollectionName": _OTHER_COLLECTION},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "fileId": file_id,
+        "collectionName": _COLLECTION,
+        "targetCollectionName": _OTHER_COLLECTION,
+        "chunks": 1,
+    }
+    # The chunks left the source and landed in the target unchanged
+    assert not _rows(milvus_indexer, _COLLECTION, file_id)
+    assert [
+        row["text"] for row in _rows(milvus_indexer, _OTHER_COLLECTION, file_id)
+    ] == ["Test document content."]
+
+
+def test_move_file_to_same_collection_returns_400(indexer_client):
+    tc, _, pre_id = indexer_client
+    response = tc.post(
+        f"/v1/files/{pre_id}/move",
+        data={"targetCollectionName": _COLLECTION, "collectionName": _COLLECTION},
+    )
+    assert response.status_code == 400
+
+
+def test_move_file_to_missing_collection_returns_404(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-missing-target-doc"
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)],
+        collection_name=_COLLECTION,
+    )
+
+    response = tc.post(
+        f"/v1/files/{file_id}/move", data={"targetCollectionName": "missing"}
+    )
+
+    assert response.status_code == 404
+    # The file stays in the source collection
+    assert _rows(milvus_indexer, _COLLECTION, file_id)
+
+
+def test_move_missing_file_returns_404(indexer_client):
+    tc, *_ = indexer_client
+    response = tc.post(
+        "/v1/files/never-indexed-doc/move",
+        data={"targetCollectionName": _OTHER_COLLECTION},
+    )
+    assert response.status_code == 404
+
+
+def test_move_file_while_job_in_flight_returns_409(indexer_client):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-busy-doc"
+    release = threading.Event()
+
+    def blocked_processing(*args, **kwargs):
+        release.wait(timeout=10)
+        return [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)]
+
+    with patch("mmore.run_index_api._process_files", side_effect=blocked_processing):
+        upload = tc.post(
+            "/v1/files",
+            data={"fileId": file_id},
+            files={"file": ("busy.txt", b"busy", "text/plain")},
+        )
+        assert upload.status_code == 202
+
+        # The upload holds the file id until its job finishes
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+
+        release.set()
+        assert _wait_job(tc, upload.json()["jobId"])["status"] == "done"
+
+    assert response.status_code == 409
+    assert "already being processed" in response.json()["detail"]
+
+
+def test_move_file_between_different_models_returns_422(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-hetero-doc"
+    hetero_collection = "move_hetero_col"
+    with (
+        patch(
+            "mmore.index.indexer.DenseModel.from_config",
+            return_value=DeterministicFakeEmbedding(size=_HETERO_DIM),
+        ),
+        patch(
+            "mmore.index.indexer.SparseModel.from_config",
+            return_value=FakeSparseEmbedding(),
+        ),
+    ):
+        Indexer(
+            dense_model_config=_HETERO_DENSE,
+            sparse_model_config=_HETERO_SPARSE,
+            client=milvus_indexer.client,
+        ).index_documents(
+            [_fake_doc(str(Path(upload_dir) / "hetero"), document_id="hetero")],
+            collection_name=hetero_collection,
+        )
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)],
+        collection_name=_COLLECTION,
+    )
+
+    response = tc.post(
+        f"/v1/files/{file_id}/move",
+        data={"targetCollectionName": hetero_collection},
+    )
+
+    assert response.status_code == 422
+    assert _rows(milvus_indexer, _COLLECTION, file_id)
+    assert not _rows(milvus_indexer, hetero_collection, file_id)
+
+
+def test_move_failure_allows_retry(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-retry-doc"
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)],
+        collection_name=_COLLECTION,
+    )
+    client = milvus_indexer.client
+    real_insert = client.insert
+
+    def insert_then_fail(*args, **kwargs):
+        real_insert(*args, **kwargs)  # the batch lands, then the call errors
+        raise RuntimeError("milvus timeout")
+
+    with patch.object(client, "insert", side_effect=insert_then_fail):
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+    assert response.status_code == 500
+    # The source is untouched; the partial copy is removed on retry.
+    assert _rows(milvus_indexer, _OTHER_COLLECTION, file_id)
+    assert _rows(milvus_indexer, _COLLECTION, file_id)
+
+    retry = tc.post(
+        f"/v1/files/{file_id}/move",
+        data={"targetCollectionName": _OTHER_COLLECTION},
+    )
+    assert retry.status_code == 200
+    assert _rows(milvus_indexer, _OTHER_COLLECTION, file_id)
+
+
+def test_move_file_with_unreadable_model_returns_422(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-no-model-doc"
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)],
+        collection_name=_COLLECTION,
+    )
+
+    with patch(
+        "mmore.run_index_api.get_model_from_index", side_effect=KeyError("model_name")
+    ):
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+
+    assert response.status_code == 422
+    assert _rows(milvus_indexer, _COLLECTION, file_id)
+
+
+def test_move_model_database_failure_returns_500(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-model-failure-doc"
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)],
+        collection_name=_COLLECTION,
+    )
+    with patch(
+        "mmore.run_index_api.get_model_from_index", side_effect=RuntimeError("offline")
+    ):
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+    assert response.status_code == 500
+    assert _rows(milvus_indexer, _COLLECTION, file_id)
+
+
+def test_move_retries_after_partial_copy(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-multi-batch-doc"
+    file_path = Path(upload_dir) / file_id
+    file_path.write_bytes(b"original")
+    documents = []
+    for i in range(257):
+        doc = _fake_doc(str(file_path), document_id=file_id)
+        doc.id = f"{file_id}+{i:03}"
+        doc.metadata.extra["marker"] = f"metadata-{i}"
+        documents.append(doc)
+    milvus_indexer.index_documents(documents, collection_name=_COLLECTION)
+
+    def rows(collection):
+        return sorted(
+            milvus_indexer.client.query(
+                collection_name=collection,
+                filter=f'document_id == "{file_id}"',
+                output_fields=[
+                    "id",
+                    "document_id",
+                    "text",
+                    "file_path",
+                    "marker",
+                    "dense_embedding",
+                    "sparse_embedding",
+                ],
+                limit=1000,
+            ),
+            key=lambda row: row["id"],
+        )
+
+    original_rows = rows(_COLLECTION)
+    insert = milvus_indexer.client.insert
+    calls = 0
+
+    def fail_second_insert(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated copy failure")
+        return insert(*args, **kwargs)
+
+    with patch.object(milvus_indexer.client, "insert", side_effect=fail_second_insert):
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+    assert response.status_code == 500
+    assert calls == 2
+    assert rows(_COLLECTION) == original_rows
+    assert len(rows(_OTHER_COLLECTION)) == 256
+    assert (
+        tc.put(
+            f"/v1/files/{file_id}",
+            files={"file": ("replacement.txt", b"replacement", "text/plain")},
+        ).status_code
+        == 409
+    )
+
+    response = tc.post(
+        f"/v1/files/{file_id}/move", data={"targetCollectionName": _OTHER_COLLECTION}
+    )
+    assert response.status_code == 200
+    assert response.json()["chunks"] == 257
+    assert not rows(_COLLECTION)
+    assert rows(_OTHER_COLLECTION) == original_rows
+    assert file_path.read_bytes() == b"original"
+
+
+def test_move_retries_after_source_deletion(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-deleted-doc"
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)],
+        collection_name=_COLLECTION,
+    )
+    flush = milvus_indexer.client.flush
+
+    def fail_source_flush(collection_name, *args, **kwargs):
+        if collection_name == _COLLECTION:
+            raise RuntimeError("simulated interruption after delete")
+        return flush(collection_name, *args, **kwargs)
+
+    with patch.object(milvus_indexer.client, "flush", side_effect=fail_source_flush):
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+    assert response.status_code == 500
+    assert _rows(milvus_indexer, _OTHER_COLLECTION, file_id)
+
+    response = tc.post(
+        f"/v1/files/{file_id}/move", data={"targetCollectionName": _OTHER_COLLECTION}
+    )
+    assert response.status_code == 200
+    assert response.json()["chunks"] == 1
+    assert not _rows(milvus_indexer, _COLLECTION, file_id)
+    assert len(_rows(milvus_indexer, _OTHER_COLLECTION, file_id)) == 1
+
+
+def test_update_does_not_recreate_file_moved_before_submit(
+    indexer_client, milvus_indexer
+):
+    from mmore.job_queue import JobQueue
+
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-before-update-submit"
+    file_path = Path(upload_dir) / file_id
+    file_path.write_bytes(b"original")
+    milvus_indexer.index_documents(
+        [_fake_doc(str(file_path), document_id=file_id)],
+        collection_name=_COLLECTION,
+    )
+    submit = JobQueue.submit
+
+    def move_then_submit(queue, *args, **kwargs):
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+        assert response.status_code == 200
+        return submit(queue, *args, **kwargs)
+
+    with patch.object(JobQueue, "submit", autospec=True, side_effect=move_then_submit):
+        response = tc.put(
+            f"/v1/files/{file_id}",
+            files={"file": ("replacement.txt", b"replacement", "text/plain")},
+        )
+    assert response.status_code == 202
+    assert _wait_job(tc, response.json()["jobId"])["status"] == "failed"
+    assert not _rows(milvus_indexer, _COLLECTION, file_id)
+    assert _rows(milvus_indexer, _OTHER_COLLECTION, file_id)
+    assert file_path.read_bytes() == b"original"
+
+
+def test_delete_file_while_job_in_flight_returns_409(indexer_client):
+    tc, upload_dir, _ = indexer_client
+    file_id = "delete-busy-doc"
+    release = threading.Event()
+
+    def blocked_processing(*args, **kwargs):
+        release.wait(timeout=10)
+        return [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)]
+
+    with patch("mmore.run_index_api._process_files", side_effect=blocked_processing):
+        upload = tc.post(
+            "/v1/files",
+            data={"fileId": file_id},
+            files={"file": ("busy.txt", b"busy", "text/plain")},
+        )
+        assert upload.status_code == 202
+
+        # Same reservation as a move: delete must wait its turn
+        response = tc.delete(f"/v1/files/{file_id}")
+
+        release.set()
+        assert _wait_job(tc, upload.json()["jobId"])["status"] == "done"
+
+    assert response.status_code == 409
+    assert Path(upload_dir, file_id).exists()
+
+
+def test_delete_cancels_unfinished_move_to_dropped_collection(
+    indexer_client, milvus_indexer
+):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-cancel-doc"
+    target = "move_cancel_target"
+    client = milvus_indexer.client
+    file_path = Path(upload_dir) / file_id
+    file_path.write_bytes(b"original")
+    milvus_indexer.index_documents(
+        [_fake_doc(str(file_path), document_id=file_id)], collection_name=_COLLECTION
+    )
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / "seed"), document_id="seed")],
+        collection_name=target,
+    )
+
+    with patch.object(client, "insert", side_effect=RuntimeError("copy failure")):
+        response = tc.post(
+            f"/v1/files/{file_id}/move", data={"targetCollectionName": target}
+        )
+    assert response.status_code == 500
+    client.drop_collection(target)
+    # The move can never finish now
+    retry = tc.post(f"/v1/files/{file_id}/move", data={"targetCollectionName": target})
+    assert retry.status_code == 404
+
+    response = tc.delete(f"/v1/files/{file_id}")
+
+    assert response.status_code == 200
+    assert not _rows(milvus_indexer, _COLLECTION, file_id)
+    assert not file_path.exists()
+    # The file id is free again
+    assert tc.delete(f"/v1/files/{file_id}").status_code == 404
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_interrupted_move_cancellation_must_finish_deleting(
+    indexer_client, milvus_indexer, copied
+):
+    tc, upload_dir, _ = indexer_client
+    file_id = f"move-interrupted-cancel-{copied}"
+    file_path = Path(upload_dir) / file_id
+    file_path.write_bytes(b"original")
+    client = milvus_indexer.client
+    milvus_indexer.index_documents(
+        [_fake_doc(str(file_path), document_id=file_id)], collection_name=_COLLECTION
+    )
+    flush = client.flush
+
+    def fail_source_flush(collection, *args, **kwargs):
+        if collection == _COLLECTION:
+            raise RuntimeError("interrupted after copy")
+        return flush(collection, *args, **kwargs)
+
+    failure = (
+        patch.object(client, "flush", side_effect=fail_source_flush)
+        if copied
+        else patch.object(client, "insert", side_effect=RuntimeError("copy failure"))
+    )
+    with failure:
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+    assert response.status_code == 500
+    assert (
+        tc.delete(
+            f"/v1/files/{file_id}", params={"collectionName": "wrong_collection"}
+        ).status_code
+        == 404
+    )
+    assert _rows(milvus_indexer, _OTHER_COLLECTION if copied else _COLLECTION, file_id)
+
+    def fail_target_flush(collection, *args, **kwargs):
+        if collection == _OTHER_COLLECTION:
+            raise RuntimeError("interrupted cancellation")
+        return flush(collection, *args, **kwargs)
+
+    with patch.object(client, "flush", side_effect=fail_target_flush):
+        response = tc.delete(f"/v1/files/{file_id}")
+    assert response.status_code == 500
+    retry_move = tc.post(
+        f"/v1/files/{file_id}/move",
+        data={"targetCollectionName": _OTHER_COLLECTION},
+    )
+    assert retry_move.status_code == 409
+    assert tc.delete(f"/v1/files/{file_id}").status_code == 200
+    assert not file_path.exists()
+
+
+def test_move_lite_does_not_probe_partitions(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-lite-no-partition-probe"
+    milvus_indexer.index_documents(
+        [_fake_doc(str(Path(upload_dir) / file_id), document_id=file_id)],
+        collection_name=_COLLECTION,
+    )
+    with patch.object(milvus_indexer.client, "list_partitions") as list_partitions:
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+    assert response.status_code == 200
+    list_partitions.assert_not_called()
+    assert not _rows(milvus_indexer, _COLLECTION, file_id)
+    assert _rows(milvus_indexer, _OTHER_COLLECTION, file_id)

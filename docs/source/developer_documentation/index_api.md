@@ -155,6 +155,39 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 **Errors**: `404` file or collection not found, `409` file already being processed, `422` file without a name, `503` job queue full.
 
 
+### 🚚 Move endpoint
+
+#### ➡️ `POST /v1/files/{fileId}/move`
+
+**Move an indexed file to another collection**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `fileId` | `str` (path) | ID of the file to move |
+| `targetCollectionName` | `str` (form) | Collection to move the file into |
+| `collectionName` | `str` (form, optional) | Collection the file is indexed in |
+- synchronous, copies the stored chunks and vectors as-is (no re-processing), so both collections must use the same embedding models
+- chunks are inserted into the target before being deleted from the source: the move is **not atomic**, an interruption can leave the file in both collections, never in neither
+- after a failed or interrupted move, retry the same request to finish it, or `DELETE` the file to cancel; if cancellation fails, retry `DELETE` to finish it
+- chunks keep their partition, created in the target if missing (Milvus Lite has no partitions)
+- the stored file (`uploads/{fileId}`) is not touched, file IDs are unique across all collections
+- reservations are process-local: run only one index API process for a database and upload directory, and do not modify those files or collections through another process during a move
+- preserve the adjacent `<upload-directory>.move-state` directory across restarts; it identifies unfinished moves
+
+**Response**:
+
+```json
+{
+  "fileId": "doc123",
+  "collectionName": "my_docs",
+  "targetCollectionName": "archive",
+  "chunks": 12
+}
+```
+
+**Errors**: `400` source and target are the same collection, `404` file or collection not found, `409` file already in the target collection or already being processed, `422` collections use different embedding models (or a collection's models can't be read), `500` internal error while moving the file.
+
+
 ### 🗑️ Delete endpoint
 
 #### ❌ `DELETE /v1/files/{fileId}`
@@ -166,6 +199,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 | `fileId` | `str` (path) | ID of the file to delete |
 | `collectionName` | `str` (query, optional) | Collection the file is indexed in |
 - deletes both local file and vector DB entry.
+- if the file has an unfinished move, deletes it from both the move's source and target (whichever still exist); if provided, `collectionName` must name one of those collections
 
 **Response**:
 
@@ -177,7 +211,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 }
 ```
 
-**Errors**: `404` file or collection not found, `500` internal error while deleting the file (vector DB or filesystem).
+**Errors**: `404` file or collection not found, `409` file being uploaded, updated or moved right now, `500` internal error while deleting the file (vector DB or filesystem).
 
 
 ### 📥 Download endpoint

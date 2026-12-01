@@ -11,9 +11,10 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,19 @@ class JobQueue:
         )
         self._executor.submit(self._run, job_id, work_fn)
         return job_id
+
+    @contextmanager
+    def reserve(self, file_id: str) -> Iterator[None]:
+        """Reserve a file for synchronous work, releasing it on exit."""
+        with self._lock:
+            if file_id in self._reserved:
+                raise DuplicateJobError(file_id)
+            self._reserved.add(file_id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._reserved.discard(file_id)
 
     def get(self, job_id: str) -> Optional[Job]:
         return self._jobs.get(job_id)
