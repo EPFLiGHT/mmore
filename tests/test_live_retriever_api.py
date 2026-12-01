@@ -30,6 +30,7 @@ from mmore.rag.model import DenseModelConfig, SparseModelConfig
 from mmore.rag.retriever import Retriever
 from mmore.run_index_api import (
     _apply_uploaded_file_metadata,
+    _chunk_level_patch_keys,
     _file_level_metadata,
     _validate_metadata_patch,
 )
@@ -1917,3 +1918,24 @@ def test_metadata_values_are_not_logged(indexer_client, milvus_indexer, caplog):
     )
     assert "secret-file" not in caplog.text
     assert "secret-chunk" not in caplog.text
+
+
+def test_chunk_level_patch_keys():
+    rows = [
+        {"id": "d+0", "fn": "a.pdf", "n": 0},
+        {"id": "d+1", "fn": "a.pdf", "n": 1},
+        {"id": "d+2", "fn": "a.pdf", "n": 2},
+    ]
+    # File-level, new and protected keys pass
+    assert _chunk_level_patch_keys({"fn": "b.pdf", "new": 1, "id": "x"}, rows) == []
+    # Chunk-level keys are refused, set or deleted
+    assert _chunk_level_patch_keys({"n": 0}, rows) == ["n"]
+    assert _chunk_level_patch_keys({"n": None}, rows) == ["n"]
+    # Retry after a partial write: written chunks already hold the new state
+    partial = [dict(rows[0], fn="b.pdf", new=1), rows[1], rows[2]]
+    assert _chunk_level_patch_keys({"fn": "b.pdf", "new": 1}, partial) == []
+    deleted = [{k: v for k, v in rows[0].items() if k != "fn"}, rows[1], rows[2]]
+    assert _chunk_level_patch_keys({"fn": None}, deleted) == []
+    # A key present on some chunks only is chunk-level
+    some = [dict(rows[0], cap="x"), rows[1], rows[2]]
+    assert _chunk_level_patch_keys({"cap": "y"}, some) == ["cap"]

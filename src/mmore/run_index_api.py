@@ -178,6 +178,40 @@ def _validate_metadata_patch(patch: Dict[str, Any]) -> List[str]:
     return errors
 
 
+_MISSING = object()
+
+
+def _chunk_level_patch_keys(patch: Dict[str, Any], rows: List[dict]) -> List[str]:
+    """Keys a file-wide patch must refuse: a write would overwrite each chunk's own value.
+
+    Chunks already holding the patched value (or lacking the key, for a delete) are
+    skipped, so retrying a patch that failed midway is still accepted. A key is
+    chunk-level if the remaining chunks do not all share one value (or all lack it).
+    """
+    keys = []
+    for key, value in patch.items():
+        if key in PROTECTED_METADATA:
+            continue
+        remaining = [
+            row.get(key, _MISSING)
+            for row in rows
+            if not (
+                key not in row
+                if value is None
+                else key in row and _json_equal(row[key], value)
+            )
+        ]
+        # ponytail: on a 2-chunk file, a chunk-level key patched to one chunk's
+        # value looks like a retry and is accepted; track patch state if it matters
+        if any(
+            (v is _MISSING) != (remaining[0] is _MISSING)
+            or (v is not _MISSING and not _json_equal(v, remaining[0]))
+            for v in remaining[1:]
+        ):
+            keys.append(key)
+    return keys
+
+
 def _merge_metadata(row: dict, patch: Dict[str, Any]) -> None:
     for key, value in patch.items():
         if value is None:
@@ -845,16 +879,10 @@ def make_router(config_path: str) -> APIRouter:
         with _reserved_file(fileId):
             rows = _existing_file_rows(fileId, collection_name)
             errors = _validate_metadata_patch(patch)
-            # A file-wide write would overwrite every chunk's own value (no undo)
-            shared = _file_level_metadata(rows)
-            existing = {k for row in rows for k in row}
             errors += [
                 f"'{key}' differs across the chunks of the file, only "
                 "file-level metadata can be patched (use the chunk endpoint)"
-                for key in patch
-                if key in existing
-                and key not in shared
-                and key not in PROTECTED_METADATA
+                for key in _chunk_level_patch_keys(patch, rows)
             ]
             if errors:
                 raise HTTPException(status_code=422, detail=errors)
