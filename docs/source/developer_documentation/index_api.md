@@ -30,7 +30,11 @@ db:
 collection_name: my_docs
 jobs_per_gpu: 1         # upload jobs processed per GPU at once
 max_queue_size: null    # pending-job cap
+pdf_processor: PDFPyMuPDF4LLMProcessor  # use PDFProcessor to opt in to Marker
 ```
+
+PDFs use PyMuPDF4LLM by default. Set `pdf_processor: PDFProcessor` to retain
+the previous Marker-based PDF processing.
 
 #### 2. Run the server
 
@@ -259,4 +263,3 @@ the collection, not the `jobId`.
 - [Indexing](../getting_started/indexing.md)
 - [Process](../getting_started/process.md)
 - [RAG](../getting_started/rag.md)
-

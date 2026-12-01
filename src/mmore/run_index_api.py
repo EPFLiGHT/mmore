@@ -53,7 +53,9 @@ POLL_INTERVAL = 2.0
 HEARTBEAT_SECONDS = 15
 
 
-def _process_files(pool, input_dir, collection_name, extensions, device, output_path):
+def _process_files(
+    pool, input_dir, collection_name, extensions, device, output_path, pdf_processor
+):
     """Run processing in the device's subprocess."""
     return pool.submit(
         process_files_default,
@@ -62,6 +64,7 @@ def _process_files(pool, input_dir, collection_name, extensions, device, output_
         extensions,
         device=device,
         output_path=output_path,
+        pdf_processor=pdf_processor,
     ).result()
 
 
@@ -94,6 +97,8 @@ def make_router(config_path: str) -> APIRouter:
     router = APIRouter()
 
     config = load_config(config_path, RetrieverConfig)
+    if config.pdf_processor not in {"PDFPyMuPDF4LLMProcessor", "PDFProcessor"}:
+        raise ValueError(f"Unsupported PDF processor: {config.pdf_processor}")
 
     MILVUS_URI = config.db.uri or "./proc_demo.db"
     MILVUS_DB = config.db.name or "my_db"
@@ -102,7 +107,7 @@ def make_router(config_path: str) -> APIRouter:
     # Initialize the index database and the processors
     indexer = get_indexer(COLLECTION_NAME, MILVUS_URI, MILVUS_DB)
     milvus_client = indexer.client
-    register_all_processors(preload=True)
+    register_all_processors(preload=False)
 
     jobs = JobQueue(
         jobs_per_gpu=config.jobs_per_gpu,
@@ -186,6 +191,7 @@ def make_router(config_path: str) -> APIRouter:
                     [extension],
                     device,
                     os.path.join(job_dir, "out"),
+                    config.pdf_processor,
                 )
                 _apply_uploaded_file_metadata(documents, file_id, filename)
 

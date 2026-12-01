@@ -628,6 +628,43 @@ def test_upload_file_success(indexer_client):
     assert Path(upload_dir, "new-doc").exists()
 
 
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [(None, "PDFPyMuPDF4LLMProcessor"), ("PDFProcessor", "PDFProcessor")],
+)
+def test_index_api_passes_pdf_processor_to_job(
+    configured, expected, tmp_path, indexer_db_path, milvus_indexer
+):
+    config = {
+        "db": {"uri": indexer_db_path, "name": "my_db"},
+        "collection_name": _COLLECTION,
+    }
+    if configured:
+        config["pdf_processor"] = configured
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    with (
+        patch("mmore.run_index_api.UPLOAD_DIR", str(tmp_path)),
+        patch("mmore.run_index_api.register_all_processors") as register_processors,
+        patch("mmore.run_index_api.get_indexer", return_value=milvus_indexer),
+        patch(
+            "mmore.run_index_api._process_files", return_value=[_fake_doc("test.pdf")]
+        ) as process,
+    ):
+        app = FastAPI()
+        app.include_router(make_index_router(str(config_path)))
+        register_processors.assert_called_once_with(preload=False)
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/files",
+                data={"fileId": f"processor-{expected}"},
+                files={"file": ("test.pdf", b"test", "application/pdf")},
+            )
+            assert response.status_code == 202
+            assert _wait_job(client, response.json()["jobId"])["status"] == "done"
+            assert process.call_args.args[-1] == expected
+
+
 def test_upload_unprocessable_file_fails_the_job(indexer_client):
     tc, upload_dir, _ = indexer_client
 
@@ -782,7 +819,9 @@ def test_upload_failed_processing_does_not_consume_id(indexer_client):
 def test_upload_bulk_files_success(indexer_client):
     tc, *_ = indexer_client
 
-    def fake_process(pool, input_dir, collection_name, extensions, device, output_path):
+    def fake_process(
+        pool, input_dir, collection_name, extensions, device, output_path, pdf_processor
+    ):
         # Each job processes a single file
         path = next(p for p in Path(input_dir).iterdir() if p.is_file())
         count = 2 if path.name.startswith("bulk-1") else 1
@@ -814,7 +853,9 @@ def test_upload_bulk_files_success(indexer_client):
 def test_upload_bulk_files_allows_duplicate_uploaded_filenames(indexer_client):
     tc, upload_dir, _ = indexer_client
 
-    def fake_process(pool, input_dir, collection_name, extensions, device, output_path):
+    def fake_process(
+        pool, input_dir, collection_name, extensions, device, output_path, pdf_processor
+    ):
         path = next(p for p in Path(input_dir).iterdir() if p.is_file())
         return [_fake_doc(str(path))]
 
@@ -874,7 +915,9 @@ def test_upload_bulk_failed_processing_does_not_consume_ids(indexer_client):
     for file_id in ids:
         assert not Path(upload_dir, file_id).exists()
 
-    def fake_process(pool, input_dir, collection_name, extensions, device, output_path):
+    def fake_process(
+        pool, input_dir, collection_name, extensions, device, output_path, pdf_processor
+    ):
         path = next(p for p in Path(input_dir).iterdir() if p.is_file())
         return [_fake_doc(str(path))]
 
