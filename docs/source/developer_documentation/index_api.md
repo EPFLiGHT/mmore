@@ -12,7 +12,7 @@ The **Indexer API** allows users to **upload, update, download, delete, and inde
 
 Uploads are **asynchronous**: the upload endpoints validate the request, queue a background job, and return `202 Accepted` with a `jobId` immediately. Processing and indexing then run in the background, one job per GPU. Clients track progress with the job status endpoints (snapshot or SSE stream).
 
-Every file operation endpoint takes an optional `collectionName` to run the operation on a collection other than the configured `collection_name`. If the passed collection does not exist, uploads create it, while update, delete and download return `404`.
+Every file operation endpoint takes an optional `collectionName` to run the operation on a collection other than the configured `collection_name`. If the passed collection does not exist, uploads create it, while update, delete, download and metadata operations return `404`.
 
 ## ⚙️ Backend server setup
 
@@ -57,6 +57,11 @@ Keep this terminal window open. The backend runs in the foreground, and closing 
 
 Uploads are processed by a background queue, one job per GPU (GPUs are auto-detected).
 Two config fields tune this:
+
+API instances sharing files must use the same uploads directory and its adjacent
+`.move-state` and `.patch-state` directories on a filesystem with cross-host
+advisory locks. Direct Milvus writers do not take these locks. Job queues and
+job status remain process-local; send job-status requests to the submitting instance.
 
 - `jobs_per_gpu` (default `1`): jobs processed per GPU at once. Total workers = GPUs * `jobs_per_gpu`.
 - `max_queue_size` (default `null` = `num_gpu` * `jobs_per_gpu` * 10): pending-job cap, uploads beyond it get `503` http error.
@@ -211,7 +216,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 }
 ```
 
-**Errors**: `404` file or collection not found, `409` file being uploaded, updated or moved right now, `500` internal error while deleting the file (vector DB or filesystem).
+**Errors**: `404` file or collection not found, `409` file being uploaded, updated, moved or having its metadata patched right now, `500` internal error while deleting the file (vector DB or filesystem).
 
 
 ### 📥 Download endpoint
@@ -225,9 +230,122 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 | `fileId` | `str` (path) | ID of the file to download |
 | `collectionName` | `str` (query, optional) | Collection the file is indexed in |
 
-Returns the file with binary content.
+Returns the file with binary content, named after the file's `filename` metadata.
 
-**Errors**: `404` file or collection not found, `500` internal error while retrieving the file.
+**Errors**: `404` file or collection not found, `409` file being processed or with unfinished work, `500` internal error while retrieving the file.
+
+### 🏷️ Metadata endpoints
+
+Metadata is stored on every chunk of a file, there are two kinds of keys:
+
+- **file-level** metadata: keys present on all chunks of the file with the same value (e.g. `filename`). `GET` and `PATCH /v1/files/{fileId}/metadata` only deal with these, a file patch is applied to every chunk.
+- **chunk-level** metadata: keys whose value differs from one chunk to another (e.g. `paragraph_positions`). They are not returned by the file `GET` and cannot be patched file-wide, use `PATCH /v1/files/{fileId}/chunks/{chunkId}/metadata` to patch a single chunk.
+
+Both patches are a merge: a new key is added, an existing key is updated and a key set to `null` is deleted.
+
+#### 🔎 `GET /v1/files/{fileId}/metadata`
+
+**Get the file-level metadata of a file**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `fileId` | `str` (path) | ID of the file |
+| `collectionName` | `str` (query, optional) | Collection the file is indexed in |
+
+**Response**: the file-level metadata, `chunks` is the number of chunks of the file.
+
+```json
+{
+  "fileId": "doc123",
+  "collectionName": "my_docs",
+  "chunks": 12,
+  "metadata": {
+    "filename": "report.pdf",
+    "file_path": "./uploads/doc123"
+  }
+}
+```
+
+**Errors**: `404` file or collection not found, `409` file being processed or with unfinished work.
+
+#### 🩹 `PATCH /v1/files/{fileId}/metadata`
+
+**Patch the file-level metadata of a file, without re-indexing**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `fileId` | `str` (path) | ID of the file |
+| `collectionName` | `str` (query, optional) | Collection the file is indexed in |
+| body | JSON object | Merged into the metadata: new keys are added, existing keys are updated, `null` deletes a key, others are left untouched |
+
+```bash
+curl -X PATCH "http://localhost:8000/v1/files/doc123/metadata?collectionName=my_docs" \
+  -H "Content-Type: application/json" \
+  -d '{"filename": "renamed.pdf"}'
+```
+
+- the patch is applied to every chunk of the file, embeddings are kept as is
+- the patch is a merge: a new key is added to every chunk, an existing key is updated, a key set to `null` is deleted from every chunk (deleting a missing key is a no-op)
+- values may be JSON arrays, objects or scalars with finite numbers; integers must be between `-2^63` and `2^64 - 1`, and `filename` must be a non-empty string or `null`
+- the file is locked while patched: conflicting work in the same API process gets `409`; another API instance waits for the shared file lock
+- a key that differs across the chunks (chunk-level) cannot be patched or deleted file-wide
+- `id`, `document_id`, `text`, the embeddings, `$meta`, `file_path`, `processed_at`, `processor_type` and `paragraph_positions` are protected
+- the chunks are rewritten in batches; after a failure or interruption, retry the same patch in the same collection. Other reads and writes return `409` until it succeeds; deleting the file cancels the unfinished patch
+
+**Response**: same shape as `GET /v1/files/{fileId}/metadata`, after the patch (`chunks` is the number of rewritten chunks).
+
+```json
+{
+  "fileId": "doc123",
+  "collectionName": "my_docs",
+  "chunks": 12,
+  "metadata": {
+    "filename": "renamed.pdf",
+    "file_path": "./uploads/doc123"
+  }
+}
+```
+
+**Errors**: `404` file or collection not found, `409` file being processed, `422` empty patch, protected key, non-finite value, invalid filename or chunk-level key. `500` write failed midway (the patch is idempotent, send it again).
+
+#### 🧩 `PATCH /v1/files/{fileId}/chunks/{chunkId}/metadata`
+
+**Patch the metadata of a single chunk, without re-indexing**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `fileId` | `str` (path) | ID of the file |
+| `chunkId` | `str` (path) | ID of the chunk within the file (as returned by `/v1/retrieve`). A single-chunk file has no chunk ID (`chunkId: null`): patch it with `PATCH /v1/files/{fileId}/metadata`, which covers its only chunk |
+| `collectionName` | `str` (query, optional) | Collection the file is indexed in |
+| body | JSON object | Merged into the chunk's metadata: new keys are added, existing keys are updated, `null` deletes a key, others are left untouched |
+
+```bash
+curl -X PATCH "http://localhost:8000/v1/files/doc123/chunks/3/metadata" \
+  -H "Content-Type: application/json" \
+  -d '{"reviewed": true}'
+```
+
+- only this chunk is rewritten, the other chunks of the file are left untouched, embeddings are kept as is
+- same rules as the file patch: protected keys cannot be changed and `null` deletes an unprotected key
+- choosing the right key is the caller's responsibility: patching a file-level key (e.g. `filename`) on one chunk makes it differ across the chunks, so it is no longer returned by `GET /v1/files/{fileId}/metadata`
+
+**Response**: every metadata of the chunk after the patch, chunk-level keys included.
+
+```json
+{
+  "fileId": "doc123",
+  "chunkId": "3",
+  "collectionName": "my_docs",
+  "metadata": {
+    "filename": "report.pdf",
+    "file_path": "./uploads/doc123",
+    "paragraph_positions": [[120, 340]],
+    "reviewed": true
+  }
+}
+```
+
+**Errors**: `404` chunk or collection not found, `409` file being processed, `422` empty patch, protected key, non-finite value or invalid filename.
 
 ### 🛰️ Job status endpoints
 

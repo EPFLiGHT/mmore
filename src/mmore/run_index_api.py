@@ -7,16 +7,21 @@ import multiprocessing
 import os
 import shutil
 import tempfile
+import threading
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path as FilePath
-from typing import Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
+import fasteners
 import grpc
 import torch
 import uvicorn
 from fastapi import (
     APIRouter,
+    Body,
     FastAPI,
     File,
     Form,
@@ -55,6 +60,35 @@ logger = logging.getLogger(__name__)
 
 POLL_INTERVAL = 2.0
 HEARTBEAT_SECONDS = 15
+
+# Rows per Milvus iterator page when reading every chunk of a file (vectors included)
+FILE_ROWS_BATCH_SIZE = 1000
+
+# Columns of the collection schema, not metadata (see Indexer._create_collection_with_schema)
+SCHEMA_FIELDS = frozenset(
+    {"id", "document_id", "text", "dense_embedding", "sparse_embedding"}
+)
+
+# Metadata managed by the API or the processing pipeline, never patchable
+PROTECTED_METADATA = SCHEMA_FIELDS | {
+    "$meta",
+    "file_path",
+    "processed_at",
+    "processor_type",
+    "paragraph_positions",
+}
+
+_FILE_LOCKS = [threading.Lock() for _ in range(64)]
+
+
+@contextmanager
+def _file_write_lock(file_id: str):
+    digest = hashlib.sha256(file_id.encode()).hexdigest()
+    with _FILE_LOCKS[int(digest[:8], 16) % len(_FILE_LOCKS)]:
+        lock_dir = FilePath(UPLOAD_DIR) / ".mmore-locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with fasteners.InterProcessLock(str(lock_dir / digest)):
+            yield
 
 
 def _process_files(
@@ -95,6 +129,101 @@ def _apply_uploaded_file_metadata(
 
         doc.metadata.extra["filename"] = filename
         doc.metadata.file_path = str(FilePath(UPLOAD_DIR) / file_id)
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(value, right[key]) for key, value in left.items()
+        )
+    return left == right
+
+
+def _shared_metadata(shared: dict, row: dict) -> dict:
+    return {k: v for k, v in shared.items() if k in row and _json_equal(v, row[k])}
+
+
+def _file_level_metadata(rows: List[dict]) -> dict:
+    """Return the metadata shared by every chunk of a file.
+
+    A key is file-level only if it is present on all rows with the same value,
+    chunk-level keys (e.g. paragraph_positions) are left out.
+    """
+    if not rows:
+        return {}
+
+    # Candidates: every metadata of the first chunk
+    shared = {k: v for k, v in rows[0].items() if k not in SCHEMA_FIELDS}
+
+    # Drop the keys missing or with another value on any other chunk
+    for i in range(1, len(rows)):
+        row = rows[i]
+        shared = _shared_metadata(shared, row)
+    return shared
+
+
+def _json_integers_in_range(value: Any) -> bool:
+    if type(value) is int:
+        return -(2**63) <= value < 2**64
+    if isinstance(value, list):
+        return all(_json_integers_in_range(item) for item in value)
+    if isinstance(value, dict):
+        return all(_json_integers_in_range(item) for item in value.values())
+    return True
+
+
+def _validate_metadata_patch(patch: Dict[str, Any]) -> List[str]:
+    errors = []
+    for key, value in patch.items():
+        if key in PROTECTED_METADATA:
+            errors.append(f"'{key}' is protected and cannot be patched")
+        elif (
+            key == "filename"
+            and value is not None
+            and not (isinstance(value, str) and value.strip())
+        ):
+            errors.append("'filename' must be a non-empty string")
+        else:
+            try:
+                json.dumps(value, allow_nan=False)
+                if not _json_integers_in_range(value):
+                    errors.append(f"'{key}' contains an out-of-range integer")
+            except (TypeError, ValueError, RecursionError):
+                errors.append(f"'{key}' must contain finite JSON values")
+    return errors
+
+
+_MISSING = object()
+
+
+def _chunk_level_patch_keys(patch: Dict[str, Any], rows: List[dict]) -> List[str]:
+    """Keys whose current values or presence differ across chunks."""
+    keys = []
+    for key in patch:
+        if key in PROTECTED_METADATA:
+            continue
+        values = [row.get(key, _MISSING) for row in rows]
+        if any(
+            (v is _MISSING) != (values[0] is _MISSING)
+            or (v is not _MISSING and not _json_equal(v, values[0]))
+            for v in values[1:]
+        ):
+            keys.append(key)
+    return keys
+
+
+def _merge_metadata(row: dict, patch: Dict[str, Any]) -> None:
+    for key, value in patch.items():
+        if value is None:
+            row.pop(key, None)
+        else:
+            row[key] = value
 
 
 def make_router(config_path: str) -> APIRouter:
@@ -161,6 +290,65 @@ def make_router(config_path: str) -> APIRouter:
             )
         return rows[0]
 
+    def _existing_file_rows(file_id: str, collection_name: str) -> List[dict]:
+        """Return every chunk of a corresponding file, raise HTTPException 404 if it has none."""
+        iterator = milvus_client.query_iterator(
+            collection_name=collection_name,
+            filter=f"document_id == {json.dumps(file_id)}",
+            output_fields=["*"],
+            batch_size=FILE_ROWS_BATCH_SIZE,
+            consistency_level="Strong",
+        )
+        try:
+            rows = list(chain.from_iterable(iter(iterator.next, [])))
+        finally:
+            iterator.close()
+        if not rows:
+            raise HTTPException(
+                status_code=404,
+                detail=f"File with ID {file_id} not found in collection {collection_name}",
+            )
+        return rows
+
+    @contextmanager
+    def _reserved_file(file_id: str, *, allow_pending_patch: bool = False):
+        """Hold the file against upload/update/move/delete, 409 if one is in flight.
+
+        Also 409 on an unfinished move: the chunks may be in two collections,
+        patching one copy would leave them out of sync.
+        """
+        try:
+            with jobs.reserve(file_id), _file_write_lock(file_id):
+                _check_no_pending_move(file_id)
+                if not allow_pending_patch:
+                    _check_no_pending_patch(file_id)
+                yield
+        except DuplicateJobError:
+            raise HTTPException(
+                status_code=409,
+                detail=f"File with ID {file_id} is being processed, retry later",
+            )
+
+    def _upsert_rows(file_id: str, collection_name: str, rows: List[dict]) -> None:
+        """Full-row upsert in batches: Milvus Lite does not support partial updates."""
+        written = 0
+        try:
+            for i in range(0, len(rows), FILE_ROWS_BATCH_SIZE):
+                batch = rows[i : i + FILE_ROWS_BATCH_SIZE]
+                milvus_client.upsert(collection_name=collection_name, data=batch)
+                written += len(batch)
+            milvus_client.flush(collection_name)
+        except Exception:
+            # Traceback in the server log only, the client gets no internals
+            logger.exception(
+                f"Patch of {file_id} failed after {written}/{len(rows)} chunks"
+            )
+            raise HTTPException(
+                status_code=500,
+                detail=f"Patch failed after {written}/{len(rows)} chunks were "
+                "written. The patch is idempotent, send it again",
+            )
+
     def _move_state_path(file_id: str) -> FilePath:
         return (
             FilePath(f"{UPLOAD_DIR}.move-state")
@@ -174,7 +362,20 @@ def make_router(config_path: str) -> APIRouter:
                 detail=f"File with ID {file_id} has an unfinished move; retry it first",
             )
 
-    def _save_move_state(path: FilePath, state: dict) -> None:
+    def _patch_state_path(file_id: str) -> FilePath:
+        return (
+            FilePath(f"{UPLOAD_DIR}.patch-state")
+            / hashlib.sha256(file_id.encode()).hexdigest()
+        )
+
+    def _check_no_pending_patch(file_id: str) -> None:
+        if _patch_state_path(file_id).exists():
+            raise HTTPException(
+                status_code=409,
+                detail=f"File with ID {file_id} has an unfinished metadata patch; retry it first",
+            )
+
+    def _save_state(path: FilePath, state: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
             try:
@@ -214,6 +415,7 @@ def make_router(config_path: str) -> APIRouter:
         def ingest(device: str) -> dict:
             try:
                 _check_no_pending_move(file_id)
+                _check_no_pending_patch(file_id)
                 if replace:
                     _existing_indexed_file(file_id, collection_name)
                 # Processing runs in the device's subprocess
@@ -233,20 +435,26 @@ def make_router(config_path: str) -> APIRouter:
                 )
                 if str(device).startswith("cuda"):
                     torch.cuda.set_device(torch.device(device))
-                if replace:
-                    indexer.client.delete(
-                        collection_name=collection_name,
-                        filter=f"document_id == {json.dumps(file_id)}",
+                with _file_write_lock(file_id):
+                    _check_no_pending_move(file_id)
+                    _check_no_pending_patch(file_id)
+                    dest = FilePath(UPLOAD_DIR) / file_id
+                    if replace:
+                        if not dest.exists():
+                            raise FileNotFoundError(f"File {file_id} was deleted")
+                        _existing_indexed_file(file_id, collection_name)
+                        indexer.client.delete(
+                            collection_name=collection_name,
+                            filter=f"document_id == {json.dumps(file_id)}",
+                        )
+                    elif dest.exists():
+                        raise FileExistsError(f"File {file_id} already exists")
+                    indexer.index_documents(
+                        documents=documents, collection_name=collection_name
                     )
-                indexer.index_documents(
-                    documents=documents, collection_name=collection_name
-                )
-                indexer.client.flush(collection_name)
-
-                # Persist the permanent copy only on success
-                dest = FilePath(UPLOAD_DIR) / file_id
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                shutil.copy2(os.path.join(input_dir, filename), dest)
+                    indexer.client.flush(collection_name)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    shutil.copy2(os.path.join(input_dir, filename), dest)
                 return {"chunks": len(documents)}
             finally:
                 shutil.rmtree(job_dir, ignore_errors=True)
@@ -302,6 +510,7 @@ def make_router(config_path: str) -> APIRouter:
         # Indexing creates the collection if it does not exist yet
         collection_name = collectionName or COLLECTION_NAME
         _check_no_pending_move(fileId)
+        _check_no_pending_patch(fileId)
         if (FilePath(UPLOAD_DIR) / fileId).exists():
             raise HTTPException(
                 status_code=409, detail=f"File with ID {fileId} already exists"
@@ -392,6 +601,12 @@ def make_router(config_path: str) -> APIRouter:
                 await file.close()
                 results.append({"fileId": file_id, "error": "unfinished move"})
                 continue
+            if _patch_state_path(file_id).exists():
+                await file.close()
+                results.append(
+                    {"fileId": file_id, "error": "unfinished metadata patch"}
+                )
+                continue
             if (FilePath(UPLOAD_DIR) / file_id).exists():
                 await file.close()
                 results.append({"fileId": file_id, "error": "already exists"})
@@ -456,6 +671,7 @@ def make_router(config_path: str) -> APIRouter:
         """
         collection_name = _existing_collection(collectionName)
         _check_no_pending_move(fileId)
+        _check_no_pending_patch(fileId)
         if not (FilePath(UPLOAD_DIR) / fileId).exists():
             raise HTTPException(
                 status_code=404, detail=f"File with ID {fileId} not found"
@@ -512,7 +728,7 @@ def make_router(config_path: str) -> APIRouter:
             500: {"description": "Internal error while deleting the file"},
         },
     )
-    async def delete_file(
+    def delete_file(
         fileId: str = Path(..., description="ID of the file to delete"),
         collectionName: Optional[str] = Query(
             None,
@@ -526,10 +742,18 @@ def make_router(config_path: str) -> APIRouter:
         """
         try:
             # Hold the file id so a concurrent upload/update/move can't race us
-            with jobs.reserve(fileId):
+            with jobs.reserve(fileId), _file_write_lock(fileId):
                 file_storage_path = FilePath(UPLOAD_DIR) / fileId
                 file_filter = f"document_id == {json.dumps(fileId)}"
                 state_path = _move_state_path(fileId)
+                patch_state_path = _patch_state_path(fileId)
+                if patch_state_path.exists():
+                    patch_state = json.loads(patch_state_path.read_text())
+                    if (collectionName or COLLECTION_NAME) != patch_state["collection"]:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"File with ID {fileId} not found in collection {collectionName or COLLECTION_NAME}",
+                        )
                 if state_path.exists():
                     # Cancel the unfinished move: wipe the file from both sides,
                     # even if one was dropped. State goes last so a crash here
@@ -545,7 +769,7 @@ def make_router(config_path: str) -> APIRouter:
                         )
                     if not state.get("deleting"):
                         state["deleting"] = True
-                        _save_move_state(state_path, state)
+                        _save_state(state_path, state)
                     for name in (state["source"], state["target"]):
                         if milvus_client.has_collection(name):
                             milvus_client.delete(
@@ -554,6 +778,7 @@ def make_router(config_path: str) -> APIRouter:
                             milvus_client.flush(name)
                     file_storage_path.unlink(missing_ok=True)
                     state_path.unlink()
+                    patch_state_path.unlink(missing_ok=True)
                     return {
                         "status": "success",
                         "message": "Unfinished move cancelled, file deleted",
@@ -562,11 +787,12 @@ def make_router(config_path: str) -> APIRouter:
 
                 collection_name = _existing_collection(collectionName)
                 # Check if file exists
-                if not file_storage_path.exists():
+                if not file_storage_path.exists() and not patch_state_path.exists():
                     raise HTTPException(
                         status_code=404, detail=f"File with ID {fileId} not found"
                     )
-                _existing_indexed_file(fileId, collection_name)
+                if not patch_state_path.exists():
+                    _existing_indexed_file(fileId, collection_name)
 
                 # Delete from vector database first. Ensure that a failure keeps the local copy
                 delete_result = milvus_client.delete(
@@ -575,7 +801,8 @@ def make_router(config_path: str) -> APIRouter:
                 logger.info(f"Deleted document from vector DB: {delete_result}")
 
                 # Delete the physical file
-                os.remove(file_storage_path)
+                file_storage_path.unlink(missing_ok=patch_state_path.exists())
+                patch_state_path.unlink(missing_ok=True)
 
             return {
                 "status": "success",
@@ -652,7 +879,8 @@ def make_router(config_path: str) -> APIRouter:
             )
 
         try:
-            with jobs.reserve(fileId):
+            with jobs.reserve(fileId), _file_write_lock(fileId):
+                _check_no_pending_patch(fileId)
                 file_filter = f"document_id == {json.dumps(fileId)}"
                 state_path = _move_state_path(fileId)
                 if state_path.exists():
@@ -708,7 +936,7 @@ def make_router(config_path: str) -> APIRouter:
                         milvus_client.delete(collection_name=target, filter=file_filter)
                         milvus_client.flush(target)
                     else:
-                        _save_move_state(state_path, state)
+                        _save_state(state_path, state)
 
                     if urlparse(MILVUS_URI).scheme.lower() not in (
                         "unix",
@@ -757,7 +985,7 @@ def make_router(config_path: str) -> APIRouter:
                         raise RuntimeError("Move found no source chunks")
                     milvus_client.flush(target)
                     state["chunks"] = chunks
-                    _save_move_state(state_path, state)
+                    _save_state(state_path, state)
 
                 chunks = state["chunks"]
                 milvus_client.delete(collection_name=source, filter=file_filter)
@@ -793,10 +1021,11 @@ def make_router(config_path: str) -> APIRouter:
                 "content": {"application/octet-stream": {}},
             },
             404: {"description": "File or collection not found"},
+            409: {"description": "File is being processed or has unfinished work"},
             500: {"description": "Internal error while retrieving the file"},
         },
     )
-    async def download_file(
+    def download_file(
         fileId: str = Path(..., description="ID of the file to download"),
         collectionName: Optional[str] = Query(
             None,
@@ -810,18 +1039,16 @@ def make_router(config_path: str) -> APIRouter:
         try:
             collection_name = _existing_collection(collectionName)
 
-            # Check if file exists
-            file_storage_path = FilePath(UPLOAD_DIR) / fileId
-            if not file_storage_path.exists():
-                raise HTTPException(
-                    status_code=404, detail=f"File with ID {fileId} not found"
+            with _reserved_file(fileId):
+                file_storage_path = FilePath(UPLOAD_DIR) / fileId
+                if not file_storage_path.exists():
+                    raise HTTPException(
+                        status_code=404, detail=f"File with ID {fileId} not found"
+                    )
+                row = _existing_indexed_file(
+                    fileId, collection_name, ["file_path", "filename"]
                 )
-
-            # Retrieve the filename from metadata
-            # all the elements with the same id refer to the same file so they have the same path
-            row = _existing_indexed_file(fileId, collection_name, ["file_path"])
-            file_path: str = row["file_path"]
-            filename = file_path.split("/")[-1]
+                filename = row.get("filename") or row["file_path"].split("/")[-1]
 
             # Return the file
             return FileResponse(
@@ -836,6 +1063,273 @@ def make_router(config_path: str) -> APIRouter:
         except Exception as e:
             logger.error(f"Error downloading file: {str(e)}", exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))
+
+    @router.get(
+        "/v1/files/{fileId}/metadata",
+        tags=["File Operations"],
+        summary="Get the file-level metadata of a file",
+        responses={
+            200: {
+                "description": "File-level metadata (shared by every chunk)",
+                "content": {
+                    "application/json": {
+                        "example": {
+                            "fileId": "doc123",
+                            "collectionName": "my_docs",
+                            "chunks": 12,
+                            "metadata": {
+                                "filename": "report.pdf",
+                                "file_path": "./uploads/doc123",
+                            },
+                        }
+                    }
+                },
+            },
+            404: {"description": "File or collection not found"},
+            409: {"description": "File is being processed or has unfinished work"},
+        },
+    )
+    def get_file_metadata(
+        fileId: str = Path(..., description="ID of the file"),
+        collectionName: Optional[str] = Query(
+            None,
+            description="Collection the file is indexed in (defaults to the "
+            "configured collection)",
+        ),
+    ):
+        """
+        Return the metadata shared by every chunk of the file.
+
+        """
+        collection_name = _existing_collection(collectionName)
+        with _reserved_file(fileId):
+            iterator = milvus_client.query_iterator(
+                collection_name=collection_name,
+                filter=f"document_id == {json.dumps(fileId)}",
+                output_fields=["$meta"],
+                batch_size=FILE_ROWS_BATCH_SIZE,
+            )
+            count = 0
+            metadata = None
+            try:
+                for row in chain.from_iterable(iter(iterator.next, [])):
+                    row = {k: v for k, v in row.items() if k not in SCHEMA_FIELDS}
+                    metadata = (
+                        row if metadata is None else _shared_metadata(metadata, row)
+                    )
+                    count += 1
+            finally:
+                iterator.close()
+        if not count:
+            raise HTTPException(
+                status_code=404,
+                detail=f"File with ID {fileId} not found in collection {collection_name}",
+            )
+        return {
+            "fileId": fileId,
+            "collectionName": collection_name,
+            "chunks": count,
+            "metadata": metadata,
+        }
+
+    @router.patch(
+        "/v1/files/{fileId}/metadata",
+        tags=["File Operations"],
+        summary="Patch the file-level metadata of a file",
+        responses={
+            200: {
+                "description": "Metadata after the patch",
+                "content": {
+                    "application/json": {
+                        "example": {
+                            "fileId": "doc123",
+                            "collectionName": "my_docs",
+                            "chunks": 12,
+                            "metadata": {
+                                "filename": "renamed.pdf",
+                                "file_path": "./uploads/doc123",
+                            },
+                        }
+                    }
+                },
+            },
+            404: {"description": "File or collection not found"},
+            422: {
+                "description": "Invalid patch (empty, protected key, "
+                "non-finite value, invalid filename or chunk-level key)"
+            },
+            409: {"description": "File is being processed, retry later"},
+            500: {
+                "description": "Write failed midway, the file may be partially "
+                "patched: send the patch again"
+            },
+        },
+    )
+    def patch_file_metadata(
+        fileId: str = Path(..., description="ID of the file"),
+        patch: Dict[str, Any] = Body(
+            ...,
+            description="Merged into the file's metadata: new keys are added, "
+            "existing keys are updated, null deletes a key, the others are left "
+            "untouched",
+            examples=[{"filename": "renamed.pdf"}],
+        ),
+        collectionName: Optional[str] = Query(
+            None,
+            description="Collection the file is indexed in (defaults to the "
+            "configured collection)",
+        ),
+    ):
+        """
+        Patch the file-level metadata on every chunk of the file, without re-indexing.
+
+        """
+        collection_name = _existing_collection(collectionName)
+        if not patch:
+            raise HTTPException(status_code=422, detail="Empty patch")
+
+        with _reserved_file(fileId, allow_pending_patch=True):
+            errors = _validate_metadata_patch(patch)
+            if errors:
+                raise HTTPException(status_code=422, detail=errors)
+            state_path = _patch_state_path(fileId)
+            digest = hashlib.sha256(
+                json.dumps(
+                    {"collection": collection_name, "patch": patch},
+                    sort_keys=True,
+                    allow_nan=False,
+                ).encode()
+            ).hexdigest()
+            rows = _existing_file_rows(fileId, collection_name)
+            if state_path.exists():
+                if json.loads(state_path.read_text()) != {
+                    "collection": collection_name,
+                    "digest": digest,
+                }:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="An unfinished metadata patch must be retried first",
+                    )
+            else:
+                errors = [
+                    f"'{key}' differs across the chunks of the file, only "
+                    "file-level metadata can be patched (use the chunk endpoint)"
+                    for key in _chunk_level_patch_keys(patch, rows)
+                ]
+                if errors:
+                    raise HTTPException(status_code=422, detail=errors)
+                _save_state(
+                    state_path, {"collection": collection_name, "digest": digest}
+                )
+
+            for row in rows:
+                _merge_metadata(row, patch)
+
+            _upsert_rows(fileId, collection_name, rows)
+            state_path.unlink()
+
+        logger.info(f"Patched metadata of {fileId} ({len(rows)} chunks)")
+        return {
+            "fileId": fileId,
+            "collectionName": collection_name,
+            "chunks": len(rows),
+            "metadata": _file_level_metadata(rows),
+        }
+
+    @router.patch(
+        "/v1/files/{fileId}/chunks/{chunkId}/metadata",
+        tags=["File Operations"],
+        summary="Patch the metadata of a single chunk",
+        responses={
+            200: {
+                "description": "Chunk metadata after the patch",
+                "content": {
+                    "application/json": {
+                        "example": {
+                            "fileId": "doc123",
+                            "chunkId": "3",
+                            "collectionName": "my_docs",
+                            "metadata": {
+                                "filename": "report.pdf",
+                                "file_path": "./uploads/doc123",
+                                "paragraph_positions": [[120, 340]],
+                                "reviewed": True,
+                            },
+                        }
+                    }
+                },
+            },
+            404: {
+                "description": "Chunk or collection not found (a single-chunk "
+                "file has no chunk ID, use the file metadata endpoint)"
+            },
+            409: {"description": "File is being processed, retry later"},
+            422: {
+                "description": "Invalid patch (empty, protected key, "
+                "non-finite value or invalid filename)"
+            },
+            500: {"description": "Write failed, send the patch again"},
+        },
+    )
+    def patch_chunk_metadata(
+        fileId: str = Path(..., description="ID of the file"),
+        chunkId: str = Path(..., description="ID of the chunk within the file"),
+        patch: Dict[str, Any] = Body(
+            ...,
+            description="Merged into the chunk's metadata: new keys are added, "
+            "existing keys are updated, null deletes a key, the others are left "
+            "untouched",
+            examples=[{"reviewed": True}],
+        ),
+        collectionName: Optional[str] = Query(
+            None,
+            description="Collection the file is indexed in (defaults to the "
+            "configured collection)",
+        ),
+    ):
+        """
+        Patch the metadata of one chunk only, without re-indexing.
+
+        The other chunks of the file are left untouched: patching a file-level key
+        here makes it differ across the chunks, choosing the right key is the caller's
+        responsibility.
+        """
+        collection_name = _existing_collection(collectionName)
+        if not patch:
+            raise HTTPException(status_code=422, detail="Empty patch")
+
+        with _reserved_file(fileId):
+            # document_id is checked too: ids are not unique across files when a
+            # fileId contains '+' (file 'a' chunk 'b+1' vs file 'a+b' chunk '1')
+            rows = milvus_client.query(
+                collection_name=collection_name,
+                filter=f"id == {json.dumps(f'{fileId}+{chunkId}')} "
+                f"and document_id == {json.dumps(fileId)}",
+                output_fields=["*"],
+                limit=1,
+            )
+            if not rows:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Chunk {chunkId} of file {fileId} not found "
+                    f"in collection {collection_name} (a single-chunk file "
+                    f"has no chunk ID, patch it with /v1/files/{fileId}/metadata)",
+                )
+            row = rows[0]
+            errors = _validate_metadata_patch(patch)
+            if errors:
+                raise HTTPException(status_code=422, detail=errors)
+
+            _merge_metadata(row, patch)
+            _upsert_rows(fileId, collection_name, [row])
+
+        logger.info(f"Patched metadata of chunk {fileId}+{chunkId}")
+        return {
+            "fileId": fileId,
+            "chunkId": chunkId,
+            "collectionName": collection_name,
+            "metadata": {k: v for k, v in row.items() if k not in SCHEMA_FIELDS},
+        }
 
     @router.get(
         "/v1/jobs/{jobId}",
