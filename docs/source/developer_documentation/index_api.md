@@ -34,8 +34,7 @@ pdf_processor: PDFPyMuPDF4LLMProcessor  # use PDFProcessor to opt in to Marker
 ```
 
 PDFs use PyMuPDF4LLM by default. Set `pdf_processor: PDFProcessor` to retain
-the previous Marker-based PDF processing. This also restores normal processing
-mode for other uploaded file types, as on the previous Index API.
+the previous Marker-based PDF processing.
 
 #### 2. Run the server
 
