@@ -528,6 +528,17 @@ def make_router(config_path: str) -> APIRouter:
                     # even if one was dropped. State goes last so a crash here
                     # leaves the cancel retryable.
                     state = json.loads(state_path.read_text())
+                    if collectionName is not None and collectionName not in (
+                        state["source"],
+                        state["target"],
+                    ):
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"File with ID {fileId} not found in collection {collectionName}",
+                        )
+                    if not state.get("deleting"):
+                        state["deleting"] = True
+                        _save_move_state(state_path, state)
                     for name in (state["source"], state["target"]):
                         if milvus_client.has_collection(name):
                             milvus_client.delete(
@@ -639,6 +650,11 @@ def make_router(config_path: str) -> APIRouter:
                 state_path = _move_state_path(fileId)
                 if state_path.exists():
                     state = json.loads(state_path.read_text())
+                    if state.get("deleting"):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"File with ID {fileId} is being deleted; retry DELETE",
+                        )
                     if state["source"] != source or state["target"] != target:
                         raise HTTPException(
                             status_code=409,

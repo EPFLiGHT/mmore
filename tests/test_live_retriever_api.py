@@ -1673,3 +1673,47 @@ def test_delete_cancels_unfinished_move_to_dropped_collection(
     assert not file_path.exists()
     # The file id is free again
     assert tc.delete(f"/v1/files/{file_id}").status_code == 404
+
+
+def test_interrupted_move_cancellation_must_finish_deleting(
+    indexer_client, milvus_indexer
+):
+    tc, upload_dir, _ = indexer_client
+    file_id = "move-interrupted-cancel"
+    file_path = Path(upload_dir) / file_id
+    file_path.write_bytes(b"original")
+    client = milvus_indexer.client
+    milvus_indexer.index_documents(
+        [_fake_doc(str(file_path), document_id=file_id)], collection_name=_COLLECTION
+    )
+    with patch.object(client, "insert", side_effect=RuntimeError("copy failure")):
+        response = tc.post(
+            f"/v1/files/{file_id}/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        )
+    assert response.status_code == 500
+    assert (
+        tc.delete(
+            f"/v1/files/{file_id}", params={"collectionName": "wrong_collection"}
+        ).status_code
+        == 404
+    )
+    assert _rows(milvus_indexer, _COLLECTION, file_id)
+
+    flush = client.flush
+
+    def fail_target_flush(collection, *args, **kwargs):
+        if collection == _OTHER_COLLECTION:
+            raise RuntimeError("interrupted cancellation")
+        return flush(collection, *args, **kwargs)
+
+    with patch.object(client, "flush", side_effect=fail_target_flush):
+        response = tc.delete(f"/v1/files/{file_id}")
+    assert response.status_code == 500
+    retry_move = tc.post(
+        f"/v1/files/{file_id}/move",
+        data={"targetCollectionName": _OTHER_COLLECTION},
+    )
+    assert retry_move.status_code == 409
+    assert tc.delete(f"/v1/files/{file_id}").status_code == 200
+    assert not file_path.exists()
