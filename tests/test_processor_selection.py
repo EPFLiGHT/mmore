@@ -6,7 +6,7 @@ from mmore.process.crawler import DispatcherReadyResult
 from mmore.process.dispatcher import Dispatcher, DispatcherConfig
 from mmore.process.processors.base import AutoProcessor, ProcessorRegistry
 from mmore.process.processors.url_processor import URLProcessor
-from mmore.type import FileDescriptor
+from mmore.type import FileDescriptor, URLDescriptor
 
 # ---------------------------------------------------------------------------
 # Definition of dummy processors: ProcessorA, ProcessorB, IncompatibleProcessor
@@ -241,6 +241,20 @@ def test_enabled_marker_is_selected_when_default_is_disabled(monkeypatch, tmp_pa
 
     assert dispatcher.intermediate_map[PDFProcessor] == [pdf_file]
     assert dispatcher.intermediate_map[PDFPyMuPDF4LLMProcessor] == []
+
+
+@pytest.mark.parametrize(("enabled", "expected"), [([], 0), (["URLProcessor"], 1)])
+def test_enabled_processors_filter_urls(monkeypatch, tmp_path, enabled, expected):
+    monkeypatch.setattr(ProcessorRegistry, "_registry", [URLProcessor])
+    result = DispatcherReadyResult(
+        urls=[URLDescriptor(url="https://example.com/page")], file_paths={}
+    )
+    config = DispatcherConfig(output_path=str(tmp_path), enabled_processors=enabled)
+    dispatcher = Dispatcher(result, DispatcherConfig.from_dict(config.to_dict()))
+
+    dispatcher._bucket_files()
+
+    assert len(dispatcher.intermediate_map[URLProcessor]) == expected
 
 
 @pytest.mark.parametrize("pdf_processor", ["PDFPyMuPDF4LLMProcessor", "PDFProcessor"])

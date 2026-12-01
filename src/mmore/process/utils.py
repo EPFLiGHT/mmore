@@ -7,6 +7,7 @@ cleaning, splitting, and aggregation.
 import json
 import logging
 import os
+import re
 from typing import List
 
 import numpy as np
@@ -66,7 +67,33 @@ def clean_text(
         lang="en",
     )
     if keep_two_line_breaks:
-        cleaned = cleaned.strip("\n")
+        parts = []
+        outside = []
+        fence = None
+        for line in cleaned.splitlines(keepends=True):
+            match = re.match(r"^ {0,3}(`{3,}|~{3,})([^\n]*)", line)
+            if fence is None and match:
+                text_outside = re.sub(r"(?m)^[ \t]+$", "", "".join(outside))
+                parts.append(re.sub(r"\n{3,}", "\n\n", text_outside))
+                outside = []
+                fence = match.group(1)
+                parts.append(line)
+            elif fence is not None:
+                parts.append(line)
+                if (
+                    match
+                    and match.group(1)[0] == fence[0]
+                    and len(match.group(1)) >= len(fence)
+                    and not match.group(2).strip()
+                ):
+                    fence = None
+            else:
+                outside.append(line)
+        text_outside = re.sub(r"(?m)^[ \t]+$", "", "".join(outside))
+        parts.append(re.sub(r"\n{3,}", "\n\n", text_outside))
+        cleaned = "".join(parts).lstrip("\n")
+        if fence is None:
+            cleaned = cleaned.rstrip("\n")
     return cleaned
 
 
