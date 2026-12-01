@@ -4,9 +4,12 @@ Integration tests for the live retrieval API using a Milvus DB:
   - Indexer HTTP API    (run_index_api.py)    → POST/PUT/DELETE/GET /v1/files
 """
 
+import hashlib
 import json
+import multiprocessing
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
@@ -1901,7 +1904,9 @@ def test_patch_chunk_does_not_touch_file_with_colliding_id(
     assert all("reviewed" not in r for r in _chunk_rows(milvus_indexer, "coll-a+b"))
 
 
-def test_patch_recovers_after_partial_failure(indexer_client, milvus_indexer):
+def test_patch_recovers_after_partial_failure(
+    indexer_client, milvus_indexer, indexer_db_path, tmp_path
+):
     tc, upload_dir, _ = indexer_client
     _index_multi_chunk_file(milvus_indexer, upload_dir, "meta-retry", _COLLECTION)
     upsert = milvus_indexer.client.upsert
@@ -1925,7 +1930,49 @@ def test_patch_recovers_after_partial_failure(indexer_client, milvus_indexer):
         "original.pdf",
         "repaired.pdf",
     }
-    assert tc.patch("/v1/files/meta-retry/metadata", json=body).status_code == 200
+    state_path = (
+        Path(f"{upload_dir}.patch-state") / hashlib.sha256(b"meta-retry").hexdigest()
+    )
+    assert state_path.exists()
+    assert "repaired.pdf" not in state_path.read_text()
+    assert tc.get("/v1/files/meta-retry/metadata").status_code == 409
+    assert tc.get("/v1/files/meta-retry").status_code == 409
+    assert (
+        tc.patch(
+            "/v1/files/meta-retry/metadata", json={"filename": "different.pdf"}
+        ).status_code
+        == 409
+    )
+    assert (
+        tc.patch(
+            "/v1/files/meta-retry/chunks/0/metadata", json={"reviewed": True}
+        ).status_code
+        == 409
+    )
+    assert (
+        tc.post(
+            "/v1/files/meta-retry/move",
+            data={"targetCollectionName": _OTHER_COLLECTION},
+        ).status_code
+        == 409
+    )
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "db": {"uri": indexer_db_path, "name": "my_db"},
+                "collection_name": _COLLECTION,
+            }
+        )
+    )
+    app = FastAPI()
+    app.include_router(make_index_router(str(config)))
+    with TestClient(app, raise_server_exceptions=False) as other:
+        assert other.get("/v1/files/meta-retry/metadata").status_code == 409
+        assert (
+            other.patch("/v1/files/meta-retry/metadata", json=body).status_code == 200
+        )
+    assert not state_path.exists()
     assert (
         tc.get("/v1/files/meta-retry/metadata").json()["metadata"]["tags"]
         == body["tags"]
@@ -1942,6 +1989,58 @@ def test_get_metadata_fetches_no_vectors(indexer_client, milvus_indexer):
     ) as query:
         assert tc.get("/v1/files/meta-fields/metadata").status_code == 200
     assert query.call_args.kwargs["output_fields"] == ["$meta"]
+
+
+def test_delete_cancels_unfinished_metadata_patch(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    file_id = "meta-delete-pending"
+    _index_multi_chunk_file(milvus_indexer, upload_dir, file_id, _COLLECTION)
+    with patch.object(
+        milvus_indexer.client, "upsert", side_effect=RuntimeError("fail")
+    ):
+        assert (
+            tc.patch(
+                f"/v1/files/{file_id}/metadata", json={"filename": "new.pdf"}
+            ).status_code
+            == 500
+        )
+    state_path = (
+        Path(f"{upload_dir}.patch-state") / hashlib.sha256(file_id.encode()).hexdigest()
+    )
+    assert state_path.exists()
+    assert tc.delete(f"/v1/files/{file_id}").status_code == 200
+    assert not state_path.exists()
+    assert not (Path(upload_dir) / file_id).exists()
+
+
+def test_delete_unfinished_patch_can_retry_after_file_error(
+    indexer_client, milvus_indexer
+):
+    tc, upload_dir, _ = indexer_client
+    file_id = "meta-delete-retry"
+    _index_multi_chunk_file(milvus_indexer, upload_dir, file_id, _COLLECTION)
+    with patch.object(
+        milvus_indexer.client, "upsert", side_effect=RuntimeError("fail")
+    ):
+        assert (
+            tc.patch(
+                f"/v1/files/{file_id}/metadata", json={"filename": "new.pdf"}
+            ).status_code
+            == 500
+        )
+    stored_file = Path(upload_dir) / file_id
+    unlink = Path.unlink
+
+    def fail_file(path, *args, **kwargs):
+        if path == stored_file:
+            raise OSError("injected file deletion failure")
+        return unlink(path, *args, **kwargs)
+
+    with patch.object(Path, "unlink", autospec=True, side_effect=fail_file):
+        assert tc.delete(f"/v1/files/{file_id}").status_code == 500
+    assert stored_file.exists()
+    assert tc.delete(f"/v1/files/{file_id}").status_code == 200
+    assert not stored_file.exists()
 
 
 def test_metadata_values_are_not_logged(indexer_client, milvus_indexer, caplog):
@@ -1975,14 +2074,149 @@ def test_chunk_level_patch_keys():
     # Chunk-level keys are refused, set or deleted
     assert _chunk_level_patch_keys({"n": 0}, rows) == ["n"]
     assert _chunk_level_patch_keys({"n": None}, rows) == ["n"]
-    # Retry after a partial write: written chunks already hold the new state
+    # A retry still needs an explicit saved patch state.
     partial = [dict(rows[0], fn="b.pdf", new=1), rows[1], rows[2]]
-    assert _chunk_level_patch_keys({"fn": "b.pdf", "new": 1}, partial) == []
+    assert _chunk_level_patch_keys({"fn": "b.pdf", "new": 1}, partial) == ["fn", "new"]
     deleted = [{k: v for k, v in rows[0].items() if k != "fn"}, rows[1], rows[2]]
-    assert _chunk_level_patch_keys({"fn": None}, deleted) == []
+    assert _chunk_level_patch_keys({"fn": None}, deleted) == ["fn"]
+    assert _chunk_level_patch_keys({"n": 1}, rows[:2]) == ["n"]
     # A key present on some chunks only is chunk-level
     some = [dict(rows[0], cap="x"), rows[1], rows[2]]
     assert _chunk_level_patch_keys({"cap": "y"}, some) == ["cap"]
+
+
+def test_file_patch_does_not_overwrite_two_chunks(indexer_client, milvus_indexer):
+    tc, upload_dir, _ = indexer_client
+    _index_multi_chunk_file(
+        milvus_indexer, upload_dir, "meta-two-chunks", _COLLECTION, n_chunks=2
+    )
+    response = tc.patch("/v1/files/meta-two-chunks/metadata", json={"chunk_no": 1})
+    assert response.status_code == 422
+    assert [
+        row["chunk_no"] for row in _chunk_rows(milvus_indexer, "meta-two-chunks")
+    ] == [
+        0,
+        1,
+    ]
+
+
+def _lock_in_process(upload_dir, started, acquired):
+    import mmore.run_index_api as api
+
+    api.UPLOAD_DIR = upload_dir
+    started.set()
+    with api._file_write_lock("same-file"):
+        acquired.set()
+
+
+def test_file_lock_across_processes(indexer_client):
+    import mmore.run_index_api as api
+
+    _, upload_dir, _ = indexer_client
+    ctx = multiprocessing.get_context("spawn")
+    started, acquired = ctx.Event(), ctx.Event()
+    child = ctx.Process(target=_lock_in_process, args=(upload_dir, started, acquired))
+    try:
+        with api._file_write_lock("same-file"):
+            child.start()
+            assert started.wait(30)
+            assert not acquired.wait(0.5)
+        assert acquired.wait(30)
+        child.join(30)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join()
+
+
+@pytest.mark.parametrize("operation", ["get", "download", "delete", "patch", "move"])
+def test_other_api_instance_waits_for_file_patch(
+    indexer_client, milvus_indexer, indexer_db_path, tmp_path, operation
+):
+    tc, upload_dir, _ = indexer_client
+    file_id = f"meta-concurrent-{operation}"
+    _index_multi_chunk_file(milvus_indexer, upload_dir, file_id, _COLLECTION)
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "db": {"uri": indexer_db_path, "name": "my_db"},
+                "collection_name": _COLLECTION,
+                "jobs_per_gpu": 1,
+            }
+        )
+    )
+    app = FastAPI()
+    app.include_router(make_index_router(str(config)))
+    first_written, release, second_started = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    upsert = milvus_indexer.client.upsert
+    calls = 0
+
+    def pause_after_first(*args, **kwargs):
+        nonlocal calls
+        result = upsert(*args, **kwargs)
+        calls += 1
+        if calls == 1:
+            first_written.set()
+            assert release.wait(10)
+        return result
+
+    with (
+        TestClient(app, raise_server_exceptions=False) as other,
+        patch("mmore.run_index_api.FILE_ROWS_BATCH_SIZE", 1),
+        patch.object(milvus_indexer.client, "upsert", side_effect=pause_after_first),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        first = pool.submit(
+            tc.patch, f"/v1/files/{file_id}/metadata", json={"filename": "new.pdf"}
+        )
+        try:
+            assert first_written.wait(10)
+
+            def second_request():
+                second_started.set()
+                if operation == "get":
+                    return other.get(f"/v1/files/{file_id}/metadata")
+                if operation == "download":
+                    return other.get(f"/v1/files/{file_id}")
+                if operation == "delete":
+                    return other.delete(f"/v1/files/{file_id}")
+                if operation == "move":
+                    return other.post(
+                        f"/v1/files/{file_id}/move",
+                        data={"targetCollectionName": _OTHER_COLLECTION},
+                    )
+                return other.patch(f"/v1/files/{file_id}/metadata", json={"pages": 5})
+
+            second = pool.submit(second_request)
+            assert second_started.wait(10)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.5)
+        finally:
+            release.set()
+        assert first.result(timeout=10).status_code == 200
+        response = second.result(timeout=10)
+        assert response.status_code == 200, response.text
+
+    if operation == "get":
+        assert response.json()["metadata"]["filename"] == "new.pdf"
+    elif operation == "download":
+        assert "new.pdf" in response.headers["content-disposition"]
+    elif operation == "delete":
+        assert _chunk_rows(milvus_indexer, file_id) == []
+    elif operation == "move":
+        moved = _chunk_rows(milvus_indexer, file_id, _OTHER_COLLECTION)
+        assert {row["filename"] for row in moved} == {"new.pdf"}
+    else:
+        assert {row["filename"] for row in _chunk_rows(milvus_indexer, file_id)} == {
+            "new.pdf"
+        }
+        assert {row["pages"] for row in _chunk_rows(milvus_indexer, file_id)} == {5}
 
 
 # ---------------------------------------------------------------------------
@@ -2250,6 +2484,13 @@ def test_move_retries_after_partial_copy(indexer_client, milvus_indexer):
     assert rows(_COLLECTION) == original_rows
     assert len(rows(_OTHER_COLLECTION)) == 256
     assert (
+        tc.get(
+            f"/v1/files/{file_id}/metadata",
+            params={"collectionName": _OTHER_COLLECTION},
+        ).status_code
+        == 409
+    )
+    assert (
         tc.put(
             f"/v1/files/{file_id}",
             files={"file": ("replacement.txt", b"replacement", "text/plain")},
@@ -2486,6 +2727,14 @@ def test_patch_metadata_during_unfinished_move_returns_409(
     assert moved.status_code == 500
 
     body = {"filename": "renamed.pdf"}
+    assert tc.get(f"/v1/files/{file_id}/metadata").status_code == 409
+    assert (
+        tc.get(
+            f"/v1/files/{file_id}/metadata",
+            params={"collectionName": _OTHER_COLLECTION},
+        ).status_code
+        == 409
+    )
     assert tc.patch(f"/v1/files/{file_id}/metadata", json=body).status_code == 409
     assert (
         tc.patch(f"/v1/files/{file_id}/chunks/0/metadata", json=body).status_code == 409

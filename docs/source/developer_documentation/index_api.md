@@ -58,6 +58,11 @@ Keep this terminal window open. The backend runs in the foreground, and closing 
 Uploads are processed by a background queue, one job per GPU (GPUs are auto-detected).
 Two config fields tune this:
 
+API instances sharing files must use the same uploads directory and its adjacent
+`.move-state` and `.patch-state` directories on a filesystem with cross-host
+advisory locks. Direct Milvus writers do not take these locks. Job queues and
+job status remain process-local; send job-status requests to the submitting instance.
+
 - `jobs_per_gpu` (default `1`): jobs processed per GPU at once. Total workers = GPUs * `jobs_per_gpu`.
 - `max_queue_size` (default `null` = `num_gpu` * `jobs_per_gpu` * 10): pending-job cap, uploads beyond it get `503` http error.
 
@@ -227,7 +232,7 @@ local use. Keep `jobs_per_gpu: 1` with Lite.
 
 Returns the file with binary content, named after the file's `filename` metadata.
 
-**Errors**: `404` file or collection not found, `500` internal error while retrieving the file.
+**Errors**: `404` file or collection not found, `409` file being processed or with unfinished work, `500` internal error while retrieving the file.
 
 ### 🏷️ Metadata endpoints
 
@@ -261,7 +266,7 @@ Both patches are a merge: a new key is added, an existing key is updated and a k
 }
 ```
 
-**Errors**: `404` file or collection not found.
+**Errors**: `404` file or collection not found, `409` file being processed or with unfinished work.
 
 #### 🩹 `PATCH /v1/files/{fileId}/metadata`
 
@@ -282,10 +287,10 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/metadata?collectionName=my_
 - the patch is applied to every chunk of the file, embeddings are kept as is
 - the patch is a merge: a new key is added to every chunk, an existing key is updated, a key set to `null` is deleted from every chunk (deleting a missing key is a no-op)
 - values may be JSON arrays, objects or scalars with finite numbers; integers must be between `-2^63` and `2^64 - 1`, and `filename` must be a non-empty string or `null`
-- the file is locked while patched: `409` if an upload/update job or another patch is in flight, and an update or delete sent meanwhile gets `409` too; a file with an unfinished move gets `409` until the move is retried or the file deleted
+- the file is locked while patched: conflicting work in the same API process gets `409`; another API instance waits for the shared file lock
 - a key that differs across the chunks (chunk-level) cannot be patched or deleted file-wide
 - `id`, `document_id`, `text`, the embeddings, `$meta`, `file_path`, `processed_at`, `processor_type` and `paragraph_positions` are protected
-- the chunks are rewritten in batches, a failure midway can leave the file partially patched: the patch is idempotent, send it again
+- the chunks are rewritten in batches; after a failure or interruption, retry the same patch in the same collection. Other reads and writes return `409` until it succeeds; deleting the file cancels the unfinished patch
 
 **Response**: same shape as `GET /v1/files/{fileId}/metadata`, after the patch (`chunks` is the number of rewritten chunks).
 

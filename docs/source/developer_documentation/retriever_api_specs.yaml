@@ -254,6 +254,8 @@ paths:
                 format: binary
         "404":
           description: File or collection not found
+        "409":
+          description: File is being processed or has unfinished work
 
   /files/{fileId}/metadata:
     get:
@@ -287,6 +289,8 @@ paths:
                 $ref: "#/components/schemas/FileMetadata"
         "404":
           description: File or collection not found
+        "409":
+          description: File is being processed or has unfinished work
 
     patch:
       tags:
@@ -301,16 +305,17 @@ paths:
         - values may be JSON arrays, objects or scalars with finite numbers;
           integers must be between -2^63 and 2^64 - 1, and `filename` must be
           a non-empty string or `null`
-        - the file is locked while patched: an upload/update job or another
-          patch in flight gets `409`
+        - conflicting work in the same API process gets `409`; other API
+          instances wait for the shared file lock
         - protected keys cannot be patched nor deleted: `id`, `document_id`,
           `text`, the embeddings, `$meta`, `file_path`, `processed_at`,
           `processor_type`, `paragraph_positions`
         - a key that differs across the chunks (chunk-level) cannot be patched
           file-wide, use `PATCH /files/{fileId}/chunks/{chunkId}/metadata`
 
-        **Warning**: the chunks are rewritten in batches, a failure midway can
-        leave the file partially patched. The patch is idempotent, send it again.
+        **Warning**: a failure can leave the file partially patched. Retry the
+        same patch in the same collection; other reads and writes return `409`
+        until it succeeds. Deleting the file cancels the unfinished patch.
       parameters:
         - name: fileId
           in: path
