@@ -1,20 +1,17 @@
 import argparse
 import asyncio
-import hashlib
 import json
 import logging
 import multiprocessing
 import os
 import shutil
 import tempfile
-import threading
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path as FilePath
 from typing import Any, Callable, Dict, List, Optional
 
-import fasteners
 import torch
 import uvicorn
 from fastapi import (
@@ -74,18 +71,6 @@ PROTECTED_METADATA = SCHEMA_FIELDS | {
     "processor_type",
     "paragraph_positions",
 }
-
-_FILE_LOCKS = [threading.Lock() for _ in range(64)]
-
-
-@contextmanager
-def _file_write_lock(file_id: str):
-    digest = hashlib.sha256(file_id.encode()).hexdigest()
-    with _FILE_LOCKS[int(digest[:8], 16) % len(_FILE_LOCKS)]:
-        lock_dir = FilePath(UPLOAD_DIR) / ".mmore-locks"
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        with fasteners.InterProcessLock(str(lock_dir / digest)):
-            yield
 
 
 def _process_files(pool, input_dir, collection_name, extensions, device, output_path):
@@ -285,7 +270,7 @@ def make_router(config_path: str) -> APIRouter:
     def _reserved_file(file_id: str):
         """Hold the file against upload/update jobs, 409 if one is in flight."""
         try:
-            with jobs.reserve(file_id), _file_write_lock(file_id):
+            with jobs.reserve(file_id):
                 yield
         except DuplicateJobError:
             raise HTTPException(
@@ -303,7 +288,8 @@ def make_router(config_path: str) -> APIRouter:
                 written += len(batch)
             milvus_client.flush(collection_name)
         except Exception:
-            logger.error(
+            # Traceback in the server log only, the client gets no internals
+            logger.exception(
                 f"Patch of {file_id} failed after {written}/{len(rows)} chunks"
             )
             raise HTTPException(
@@ -355,24 +341,25 @@ def make_router(config_path: str) -> APIRouter:
                 )
                 if str(device).startswith("cuda"):
                     torch.cuda.set_device(torch.device(device))
-                with _file_write_lock(file_id):
-                    dest = FilePath(UPLOAD_DIR) / file_id
-                    if replace:
-                        if not dest.exists():
-                            raise FileNotFoundError(f"File {file_id} was deleted")
-                        _existing_indexed_file(file_id, collection_name)
-                        indexer.client.delete(
-                            collection_name=collection_name,
-                            filter=f"document_id == {json.dumps(file_id)}",
-                        )
-                    elif dest.exists():
-                        raise FileExistsError(f"File {file_id} already exists")
-                    indexer.index_documents(
-                        documents=documents, collection_name=collection_name
+                # The queue reserves file_id for the whole job, so no patch or
+                # delete of this file runs concurrently
+                dest = FilePath(UPLOAD_DIR) / file_id
+                if replace:
+                    if not dest.exists():
+                        raise FileNotFoundError(f"File {file_id} was deleted")
+                    _existing_indexed_file(file_id, collection_name)
+                    indexer.client.delete(
+                        collection_name=collection_name,
+                        filter=f"document_id == {json.dumps(file_id)}",
                     )
-                    indexer.client.flush(collection_name)
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    shutil.copy2(os.path.join(input_dir, filename), dest)
+                elif dest.exists():
+                    raise FileExistsError(f"File {file_id} already exists")
+                indexer.index_documents(
+                    documents=documents, collection_name=collection_name
+                )
+                indexer.client.flush(collection_name)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(os.path.join(input_dir, filename), dest)
                 return {"chunks": len(documents)}
             finally:
                 shutil.rmtree(job_dir, ignore_errors=True)
@@ -770,24 +757,21 @@ def make_router(config_path: str) -> APIRouter:
 
         """
         collection_name = _existing_collection(collectionName)
-        with _file_write_lock(fileId):
-            iterator = milvus_client.query_iterator(
-                collection_name=collection_name,
-                filter=f"document_id == {json.dumps(fileId)}",
-                output_fields=["$meta"],
-                batch_size=FILE_ROWS_BATCH_SIZE,
-            )
-            count = 0
-            metadata = None
-            try:
-                for row in chain.from_iterable(iter(iterator.next, [])):
-                    row = {k: v for k, v in row.items() if k not in SCHEMA_FIELDS}
-                    metadata = (
-                        row if metadata is None else _shared_metadata(metadata, row)
-                    )
-                    count += 1
-            finally:
-                iterator.close()
+        iterator = milvus_client.query_iterator(
+            collection_name=collection_name,
+            filter=f"document_id == {json.dumps(fileId)}",
+            output_fields=["$meta"],
+            batch_size=FILE_ROWS_BATCH_SIZE,
+        )
+        count = 0
+        metadata = None
+        try:
+            for row in chain.from_iterable(iter(iterator.next, [])):
+                row = {k: v for k, v in row.items() if k not in SCHEMA_FIELDS}
+                metadata = row if metadata is None else _shared_metadata(metadata, row)
+                count += 1
+        finally:
+            iterator.close()
         if not count:
             raise HTTPException(
                 status_code=404,
@@ -824,7 +808,7 @@ def make_router(config_path: str) -> APIRouter:
             404: {"description": "File or collection not found"},
             422: {
                 "description": "Invalid patch (empty, protected key, "
-                "non-finite value or invalid filename)"
+                "non-finite value, invalid filename or chunk-level key)"
             },
             409: {"description": "File is being processed, retry later"},
             500: {
@@ -861,6 +845,17 @@ def make_router(config_path: str) -> APIRouter:
         with _reserved_file(fileId):
             rows = _existing_file_rows(fileId, collection_name)
             errors = _validate_metadata_patch(patch)
+            # A file-wide write would overwrite every chunk's own value (no undo)
+            shared = _file_level_metadata(rows)
+            existing = {k for row in rows for k in row}
+            errors += [
+                f"'{key}' differs across the chunks of the file, only "
+                "file-level metadata can be patched (use the chunk endpoint)"
+                for key in patch
+                if key in existing
+                and key not in shared
+                and key not in PROTECTED_METADATA
+            ]
             if errors:
                 raise HTTPException(status_code=422, detail=errors)
 

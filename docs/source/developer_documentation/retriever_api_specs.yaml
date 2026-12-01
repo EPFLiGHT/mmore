@@ -301,12 +301,13 @@ paths:
         - values may be JSON arrays, objects or scalars with finite numbers;
           integers must be between -2^63 and 2^64 - 1, and `filename` must be
           a non-empty string or `null`
-        - the file is locked while patched: an in-process upload/update job or
-          patch gets `409`; other API instances wait for the shared lock
+        - the file is locked while patched: an upload/update job or another
+          patch in flight gets `409`
         - protected keys cannot be patched nor deleted: `id`, `document_id`,
           `text`, the embeddings, `$meta`, `file_path`, `processed_at`,
           `processor_type`, `paragraph_positions`
-        - patching a key that differs across chunks replaces it on every chunk
+        - a key that differs across the chunks (chunk-level) cannot be patched
+          file-wide, use `PATCH /files/{fileId}/chunks/{chunkId}/metadata`
 
         **Warning**: the chunks are rewritten in batches, a failure midway can
         leave the file partially patched. The patch is idempotent, send it again.
@@ -346,8 +347,8 @@ paths:
           description: File is being processed (upload/update job or another patch), retry later
         "422":
           description: |
-            Invalid patch (empty, protected key, non-finite value or invalid
-            filename), with the list of problems in `detail`
+            Invalid patch (empty, protected key, non-finite value, invalid
+            filename or chunk-level key), with the list of problems in `detail`
           content:
             application/json:
               schema:

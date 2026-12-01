@@ -5,10 +5,7 @@ Integration tests for the live retrieval API using a Milvus DB:
 """
 
 import json
-import multiprocessing
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
@@ -1516,6 +1513,8 @@ def test_patch_merges_new_keys_on_every_chunk(indexer_client, milvus_indexer):
         {"filename": 42},  # type change string -> number
         {"filename": ""},  # filename must be a non-empty string
         {"file_path": None},  # protected keys cannot be deleted
+        {"chunk_no": 0},  # chunk-level key would be flattened on every chunk
+        {"chunk_no": None},  # chunk-level key cannot be deleted file-wide
         {},  # empty patch
     ],
 )
@@ -1532,6 +1531,7 @@ def test_patch_invalid_returns_422_and_changes_nothing(
     after = _chunk_rows(milvus_indexer, "meta-invalid-doc")
     assert [r["filename"] for r in after] == [r["filename"] for r in before]
     assert [r["pages"] for r in after] == [r["pages"] for r in before]
+    assert [r["chunk_no"] for r in after] == [0, 1, 2]
 
 
 def test_patch_nonexistent_file_returns_404(indexer_client):
@@ -1917,103 +1917,3 @@ def test_metadata_values_are_not_logged(indexer_client, milvus_indexer, caplog):
     )
     assert "secret-file" not in caplog.text
     assert "secret-chunk" not in caplog.text
-
-
-def _lock_in_process(upload_dir, started, acquired):
-    import mmore.run_index_api as api
-
-    api.UPLOAD_DIR = upload_dir
-    started.set()
-    with api._file_write_lock("same-file"):
-        acquired.set()
-
-
-def test_file_lock_across_processes(indexer_client):
-    import mmore.run_index_api as api
-
-    _, upload_dir, _ = indexer_client
-    ctx = multiprocessing.get_context("spawn")
-    started, acquired = ctx.Event(), ctx.Event()
-    child = ctx.Process(target=_lock_in_process, args=(upload_dir, started, acquired))
-    try:
-        with api._file_write_lock("same-file"):
-            child.start()
-            assert started.wait(30)
-            assert not acquired.wait(0.5)
-        assert acquired.wait(30)
-        child.join(30)
-        assert child.exitcode == 0
-    finally:
-        if child.is_alive():
-            child.terminate()
-            child.join()
-
-
-@pytest.mark.parametrize("operation", ["get", "delete"])
-def test_other_api_instance_waits_for_file_patch(
-    indexer_client, milvus_indexer, indexer_db_path, tmp_path, operation
-):
-    tc, upload_dir, _ = indexer_client
-    file_id = f"meta-concurrent-{operation}"
-    _index_multi_chunk_file(milvus_indexer, upload_dir, file_id, _COLLECTION)
-    config = tmp_path / "config.yaml"
-    config.write_text(
-        yaml.safe_dump(
-            {
-                "db": {"uri": indexer_db_path, "name": "my_db"},
-                "collection_name": _COLLECTION,
-                "jobs_per_gpu": 1,
-            }
-        )
-    )
-    app = FastAPI()
-    app.include_router(make_index_router(str(config)))
-    first_written, release, second_started = (
-        threading.Event(),
-        threading.Event(),
-        threading.Event(),
-    )
-    upsert = milvus_indexer.client.upsert
-    calls = 0
-
-    def pause_after_first(*args, **kwargs):
-        nonlocal calls
-        result = upsert(*args, **kwargs)
-        calls += 1
-        if calls == 1:
-            first_written.set()
-            assert release.wait(10)
-        return result
-
-    with (
-        TestClient(app, raise_server_exceptions=False) as other,
-        patch("mmore.run_index_api.FILE_ROWS_BATCH_SIZE", 1),
-        patch.object(milvus_indexer.client, "upsert", side_effect=pause_after_first),
-        ThreadPoolExecutor(max_workers=2) as pool,
-    ):
-        first = pool.submit(
-            tc.patch, f"/v1/files/{file_id}/metadata", json={"filename": "new.pdf"}
-        )
-        try:
-            assert first_written.wait(10)
-
-            def second_request():
-                second_started.set()
-                if operation == "get":
-                    return other.get(f"/v1/files/{file_id}/metadata")
-                return other.delete(f"/v1/files/{file_id}")
-
-            second = pool.submit(second_request)
-            assert second_started.wait(10)
-            with pytest.raises(TimeoutError):
-                second.result(timeout=0.5)
-        finally:
-            release.set()
-        assert first.result(timeout=10).status_code == 200
-        response = second.result(timeout=10)
-        assert response.status_code == 200
-
-    if operation == "get":
-        assert response.json()["metadata"]["filename"] == "new.pdf"
-    else:
-        assert _chunk_rows(milvus_indexer, file_id) == []
