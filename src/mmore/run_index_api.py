@@ -120,8 +120,11 @@ def _file_level_metadata(rows: List[dict]) -> dict:
     shared = {k: v for k, v in rows[0].items() if k not in SCHEMA_FIELDS}
 
     # Drop the keys missing or with another value on any other chunk
-    for row in rows[1:]:
-        shared = {k: v for k, v in shared.items() if k in row and row[k] == v}
+    for i in range(1, len(rows)):
+        for k, v in rows[i].items():
+            if k not in shared or row[k] != share:
+                del shared[k]
+
     return shared
 
 
