@@ -162,6 +162,16 @@ def _file_level_metadata(rows: List[dict]) -> dict:
     return shared
 
 
+def _json_integers_in_range(value: Any) -> bool:
+    if type(value) is int:
+        return -(2**63) <= value < 2**64
+    if isinstance(value, list):
+        return all(_json_integers_in_range(item) for item in value)
+    if isinstance(value, dict):
+        return all(_json_integers_in_range(item) for item in value.values())
+    return True
+
+
 def _validate_metadata_patch(patch: Dict[str, Any]) -> List[str]:
     errors = []
     for key, value in patch.items():
@@ -176,7 +186,9 @@ def _validate_metadata_patch(patch: Dict[str, Any]) -> List[str]:
         else:
             try:
                 json.dumps(value, allow_nan=False)
-            except (TypeError, ValueError):
+                if not _json_integers_in_range(value):
+                    errors.append(f"'{key}' contains an out-of-range integer")
+            except (TypeError, ValueError, RecursionError):
                 errors.append(f"'{key}' must contain finite JSON values")
     return errors
 

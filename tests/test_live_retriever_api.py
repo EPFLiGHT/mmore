@@ -30,6 +30,7 @@ from pymilvus import MilvusClient
 from mmore.index.indexer import Indexer
 from mmore.job_queue import DuplicateJobError, JobQueue
 from mmore.rag.model import DenseModelConfig, SparseModelConfig
+from mmore.rag.retriever import Retriever
 from mmore.run_index_api import (
     _apply_uploaded_file_metadata,
     _file_level_metadata,
@@ -1401,6 +1402,46 @@ def test_patch_filename_is_used_on_download(indexer_client, milvus_indexer):
     assert "renamed.pdf" in response.headers["content-disposition"]
 
 
+def test_patch_filename_is_visible_through_retriever(
+    indexer_client, milvus_indexer, indexer_db_path, tmp_path
+):
+    tc, upload_dir, _ = indexer_client
+    _index_multi_chunk_file(milvus_indexer, upload_dir, "meta-retriever", _COLLECTION)
+    config = tmp_path / "retriever.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "db": {"uri": indexer_db_path, "name": "my_db"},
+                "collection_name": _COLLECTION,
+                "reranker_model_name": None,
+            }
+        )
+    )
+    retriever = Retriever.model_construct(client=milvus_indexer.client)
+    with (
+        patch("mmore.run_retriever.Retriever.from_config", return_value=retriever),
+        patch(
+            "mmore.run_retriever._collection_models",
+            return_value=(DenseModelConfig(model_name="debug"), _HETERO_SPARSE),
+        ),
+    ):
+        app = FastAPI()
+        app.include_router(make_router(str(config)))
+    retriever_client = TestClient(app)
+
+    assert (
+        tc.patch(
+            "/v1/files/meta-retriever/metadata", json={"filename": "renamed.pdf"}
+        ).status_code
+        == 200
+    )
+    chunk = retriever_client.get("/v1/chunks/meta-retriever/0")
+    assert chunk.status_code == 200
+    assert chunk.json()["filename"] == "renamed.pdf"
+    files = retriever_client.get("/list_files").json()
+    assert {"id": "meta-retriever", "filename": "renamed.pdf"} in files
+
+
 def test_patch_updates_given_keys_and_keeps_the_others(indexer_client, milvus_indexer):
     tc, upload_dir, _ = indexer_client
     _index_multi_chunk_file(milvus_indexer, upload_dir, "meta-keep-doc", _COLLECTION)
@@ -1679,8 +1720,20 @@ def test_validate_patch_rejects_non_finite_numbers():
         assert _validate_metadata_patch({"score": [value]})
 
 
+@pytest.mark.parametrize("value", [2**64, -(2**63) - 1, {"nested": [2**64]}])
+def test_patch_rejects_out_of_range_integers(indexer_client, milvus_indexer, value):
+    tc, upload_dir, _ = indexer_client
+    _index_multi_chunk_file(milvus_indexer, upload_dir, "meta-large-int", _COLLECTION)
+    response = tc.patch("/v1/files/meta-large-int/metadata", json={"size": value})
+    assert response.status_code == 422
+    assert all(
+        "size" not in row for row in _chunk_rows(milvus_indexer, "meta-large-int")
+    )
+
+
 def test_validate_patch_accepts_json_arrays_and_objects():
     assert not _validate_metadata_patch({"tags": ["a", {"reviewed": True}]})
+    assert not _validate_metadata_patch({"limits": [-(2**63), 2**64 - 1]})
 
 
 @pytest.mark.parametrize("key", ["$meta", "paragraph_positions"])

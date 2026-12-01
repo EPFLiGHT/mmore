@@ -299,7 +299,8 @@ paths:
         - a new key is added, an existing key is updated, a key set to `null`
           is deleted (deleting a missing key is a no-op)
         - values may be JSON arrays, objects or scalars with finite numbers;
-          `filename` must be a non-empty string or `null`
+          integers must be between -2^63 and 2^64 - 1, and `filename` must be
+          a non-empty string or `null`
         - the file is locked while patched: an in-process upload/update job or
           patch gets `409`; other API instances wait for the shared lock
         - protected keys cannot be patched nor deleted: `id`, `document_id`,

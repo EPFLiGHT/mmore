@@ -246,7 +246,7 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/metadata?collectionName=my_
 
 - the patch is applied to every chunk of the file, embeddings are kept as is
 - the patch is a merge: a new key is added to every chunk, an existing key is updated, a key set to `null` is deleted from every chunk (deleting a missing key is a no-op)
-- values may be JSON arrays, objects or scalars with finite numbers; `filename` must be a non-empty string or `null`
+- values may be JSON arrays, objects or scalars with finite numbers; integers must be between `-2^63` and `2^64 - 1`, and `filename` must be a non-empty string or `null`
 - the file is locked while patched: an upload/update job or patch in the same API process returns `409`; another API instance waits for the shared lock
 - `id`, `document_id`, `text`, the embeddings, `$meta`, `file_path`, `processed_at`, `processor_type` and `paragraph_positions` are protected
 - the chunks are rewritten in batches, a failure midway can leave the file partially patched: the patch is idempotent, send it again
