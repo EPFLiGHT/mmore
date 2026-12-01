@@ -1675,18 +1675,31 @@ def test_delete_cancels_unfinished_move_to_dropped_collection(
     assert tc.delete(f"/v1/files/{file_id}").status_code == 404
 
 
+@pytest.mark.parametrize("copied", [False, True])
 def test_interrupted_move_cancellation_must_finish_deleting(
-    indexer_client, milvus_indexer
+    indexer_client, milvus_indexer, copied
 ):
     tc, upload_dir, _ = indexer_client
-    file_id = "move-interrupted-cancel"
+    file_id = f"move-interrupted-cancel-{copied}"
     file_path = Path(upload_dir) / file_id
     file_path.write_bytes(b"original")
     client = milvus_indexer.client
     milvus_indexer.index_documents(
         [_fake_doc(str(file_path), document_id=file_id)], collection_name=_COLLECTION
     )
-    with patch.object(client, "insert", side_effect=RuntimeError("copy failure")):
+    flush = client.flush
+
+    def fail_source_flush(collection, *args, **kwargs):
+        if collection == _COLLECTION:
+            raise RuntimeError("interrupted after copy")
+        return flush(collection, *args, **kwargs)
+
+    failure = (
+        patch.object(client, "flush", side_effect=fail_source_flush)
+        if copied
+        else patch.object(client, "insert", side_effect=RuntimeError("copy failure"))
+    )
+    with failure:
         response = tc.post(
             f"/v1/files/{file_id}/move",
             data={"targetCollectionName": _OTHER_COLLECTION},
@@ -1698,9 +1711,7 @@ def test_interrupted_move_cancellation_must_finish_deleting(
         ).status_code
         == 404
     )
-    assert _rows(milvus_indexer, _COLLECTION, file_id)
-
-    flush = client.flush
+    assert _rows(milvus_indexer, _OTHER_COLLECTION if copied else _COLLECTION, file_id)
 
     def fail_target_flush(collection, *args, **kwargs):
         if collection == _OTHER_COLLECTION:
