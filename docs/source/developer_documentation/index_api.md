@@ -54,6 +54,9 @@ Keep this terminal window open. The backend runs in the foreground, and closing 
 Uploads are processed by a background queue, one job per GPU (GPUs are auto-detected).
 Two config fields tune this:
 
+All API instances sharing files must use the same uploads directory on a filesystem
+supporting cross-host advisory locks. Direct database writers do not take these locks.
+
 - `jobs_per_gpu` (default `1`): jobs processed per GPU at once. Total workers = GPUs * `jobs_per_gpu`.
 - `max_queue_size` (default `null` = `num_gpu` * `jobs_per_gpu` * 10): pending-job cap, uploads beyond it get `503` http error.
 
@@ -196,7 +199,7 @@ Returns the file with binary content, named after the file's `filename` metadata
 Metadata is stored on every chunk of a file, there are two kinds of keys:
 
 - **file-level** metadata: keys present on all chunks of the file with the same value (e.g. `filename`). `GET` and `PATCH /v1/files/{fileId}/metadata` only deal with these, a file patch is applied to every chunk.
-- **chunk-level** metadata: keys whose value differs from one chunk to another (e.g. `paragraph_positions`). They are not returned by the file `GET` and cannot be patched file-wide, use `PATCH /v1/files/{fileId}/chunks/{chunkId}/metadata` to patch a single chunk.
+- **chunk-level** metadata: keys whose value differs from one chunk to another (e.g. `paragraph_positions`). They are not returned by the file `GET`. A file-wide patch replaces an unprotected key on every chunk.
 
 Both patches are a merge: a new key is added, an existing key is updated and a key set to `null` is deleted.
 
@@ -243,10 +246,9 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/metadata?collectionName=my_
 
 - the patch is applied to every chunk of the file, embeddings are kept as is
 - the patch is a merge: a new key is added to every chunk, an existing key is updated, a key set to `null` is deleted from every chunk (deleting a missing key is a no-op)
-- values must be finite JSON scalars (string, number, boolean), `filename` must be a non-empty string
-- the file is locked while patched: `409` if an upload/update job or another patch is in flight, and an update or delete sent meanwhile gets `409` too
-- an existing key keeps its type (a string stays a string, a number a number)
-- `id`, `document_id`, `text`, the embeddings, `file_path`, `processed_at` and `processor_type` are protected
+- values may be JSON arrays, objects or scalars with finite numbers; `filename` must be a non-empty string or `null`
+- the file is locked while patched: an upload/update job or patch in the same API process returns `409`; another API instance waits for the shared lock
+- `id`, `document_id`, `text`, the embeddings, `$meta`, `file_path`, `processed_at`, `processor_type` and `paragraph_positions` are protected
 - the chunks are rewritten in batches, a failure midway can leave the file partially patched: the patch is idempotent, send it again
 
 **Response**: same shape as `GET /v1/files/{fileId}/metadata`, after the patch (`chunks` is the number of rewritten chunks).
@@ -263,7 +265,7 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/metadata?collectionName=my_
 }
 ```
 
-**Errors**: `404` file or collection not found, `409` file being processed, `422` invalid patch (empty, protected key, wrong type, non-scalar or non-finite value, empty `filename`, or chunk-level key, including setting it to `null`), with the list of problems in `detail`. `500` write failed midway (the patch is idempotent, send it again).
+**Errors**: `404` file or collection not found, `409` file being processed, `422` empty patch, protected key, non-finite value or invalid filename. `500` write failed midway (the patch is idempotent, send it again).
 
 #### 🧩 `PATCH /v1/files/{fileId}/chunks/{chunkId}/metadata`
 
@@ -283,7 +285,7 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/chunks/3/metadata" \
 ```
 
 - only this chunk is rewritten, the other chunks of the file are left untouched, embeddings are kept as is
-- same rules as the file patch: protected keys (they cannot be deleted either), JSON scalars or `null` to delete, an existing key keeps its type
+- same rules as the file patch: protected keys cannot be changed and `null` deletes an unprotected key
 - choosing the right key is the caller's responsibility: patching a file-level key (e.g. `filename`) on one chunk makes it differ across the chunks, so it is no longer returned by `GET /v1/files/{fileId}/metadata`
 
 **Response**: every metadata of the chunk after the patch, chunk-level keys included.
@@ -302,7 +304,9 @@ curl -X PATCH "http://localhost:8000/v1/files/doc123/chunks/3/metadata" \
 }
 ```
 
-**Errors**: `404` chunk or collection not found, `409` file being processed, `422` invalid patch (empty, protected key, wrong type, non-scalar or non-finite value, empty `filename`), with the list of problems in `detail`.
+**Errors**: `404` chunk or collection not found, `409` file being processed, `422` empty patch, protected key, non-finite value or invalid filename.
+
+Maintainer follow-up: reassess removing the chunk PATCH endpoint in a later PR; issue #345 requested file-level metadata.
 
 ### 🛰️ Job status endpoints
 
@@ -372,4 +376,3 @@ the collection, not the `jobId`.
 - [Indexing](../getting_started/indexing.md)
 - [Process](../getting_started/process.md)
 - [RAG](../getting_started/rag.md)
-

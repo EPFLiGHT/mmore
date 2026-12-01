@@ -1,18 +1,20 @@
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
-import math
 import multiprocessing
 import os
 import shutil
 import tempfile
+import threading
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path as FilePath
 from typing import Any, Callable, Dict, List, Optional
 
+import fasteners
 import torch
 import uvicorn
 from fastapi import (
@@ -65,9 +67,25 @@ SCHEMA_FIELDS = frozenset(
 )
 
 # Metadata managed by the API or the processing pipeline, never patchable
-PROTECTED_METADATA = SCHEMA_FIELDS | {"file_path", "processed_at", "processor_type"}
+PROTECTED_METADATA = SCHEMA_FIELDS | {
+    "$meta",
+    "file_path",
+    "processed_at",
+    "processor_type",
+    "paragraph_positions",
+}
 
-PATCHABLE_TYPES = (str, int, float, bool)
+_FILE_LOCKS = [threading.Lock() for _ in range(64)]
+
+
+@contextmanager
+def _file_write_lock(file_id: str):
+    digest = hashlib.sha256(file_id.encode()).hexdigest()
+    with _FILE_LOCKS[int(digest[:8], 16) % len(_FILE_LOCKS)]:
+        lock_dir = FilePath(UPLOAD_DIR) / ".mmore-locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with fasteners.InterProcessLock(str(lock_dir / digest)):
+            yield
 
 
 def _process_files(pool, input_dir, collection_name, extensions, device, output_path):
@@ -107,6 +125,24 @@ def _apply_uploaded_file_metadata(
         doc.metadata.file_path = str(FilePath(UPLOAD_DIR) / file_id)
 
 
+def _json_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(value, right[key]) for key, value in left.items()
+        )
+    return left == right
+
+
+def _shared_metadata(shared: dict, row: dict) -> dict:
+    return {k: v for k, v in shared.items() if k in row and _json_equal(v, row[k])}
+
+
 def _file_level_metadata(rows: List[dict]) -> dict:
     """Return the metadata shared by every chunk of a file.
 
@@ -122,72 +158,35 @@ def _file_level_metadata(rows: List[dict]) -> dict:
     # Drop the keys missing or with another value on any other chunk
     for i in range(1, len(rows)):
         row = rows[i]
-        shared = {k: v for k, v in shared.items() if k in row and row[k] == v}
+        shared = _shared_metadata(shared, row)
     return shared
 
 
-def _json_type(value: Any) -> str:
-    """JSON type name of a scalar, bool checked before int since bool subclasses int."""
-    if isinstance(value, bool):
-        return "boolean"
-    if isinstance(value, (int, float)):
-        return "number"
-    if isinstance(value, str):
-        return "string"
-    if isinstance(value, dict):
-        return "object"
-    if isinstance(value, list):
-        return "array"
-    if value is None:
-        return "null"
-    return type(value).__name__
-
-
-def _validate_metadata_patch(patch: Dict[str, Any], rows: List[dict]) -> List[str]:
-    """Check a merge patch against the file's chunks, return the list of errors.
-
-    The patch is a merge: a new key is added, an existing key is updated,
-    a key set to null is deleted (a missing one is a no-op).
-    - protected keys cannot be patched, nor deleted
-    - an existing key must be file-level (same value on all chunks)
-    - an existing key keeps its JSON type
-    """
-    shared = _file_level_metadata(rows)
-    existing = {k for row in rows for k in row} - SCHEMA_FIELDS
+def _validate_metadata_patch(patch: Dict[str, Any]) -> List[str]:
     errors = []
     for key, value in patch.items():
         if key in PROTECTED_METADATA:
             errors.append(f"'{key}' is protected and cannot be patched")
-        elif value is not None and not isinstance(value, PATCHABLE_TYPES):
-            errors.append(
-                f"'{key}' must be a string, number, boolean or null, "
-                f"got {_json_type(value)}"
-            )
-        elif isinstance(value, float) and not math.isfinite(value):
-            errors.append(f"'{key}' must be a finite number")
         elif (
             key == "filename"
             and value is not None
             and not (isinstance(value, str) and value.strip())
         ):
-            # Used as the download name: must stay a non-empty string even when new
             errors.append("'filename' must be a non-empty string")
-        elif key in existing and key not in shared:
-            errors.append(
-                f"'{key}' differs across the chunks of the file, "
-                "only file-level metadata can be patched"
-            )
-        elif (
-            value is not None
-            and key in shared
-            and shared[key] is not None
-            and _json_type(value) != _json_type(shared[key])
-        ):
-            errors.append(
-                f"'{key}' must stay a {_json_type(shared[key])}, "
-                f"got {_json_type(value)}"
-            )
+        else:
+            try:
+                json.dumps(value, allow_nan=False)
+            except (TypeError, ValueError):
+                errors.append(f"'{key}' must contain finite JSON values")
     return errors
+
+
+def _merge_metadata(row: dict, patch: Dict[str, Any]) -> None:
+    for key, value in patch.items():
+        if value is None:
+            row.pop(key, None)
+        else:
+            row[key] = value
 
 
 def make_router(config_path: str) -> APIRouter:
@@ -274,7 +273,7 @@ def make_router(config_path: str) -> APIRouter:
     def _reserved_file(file_id: str):
         """Hold the file against upload/update jobs, 409 if one is in flight."""
         try:
-            with jobs.reserve(file_id):
+            with jobs.reserve(file_id), _file_write_lock(file_id):
                 yield
         except DuplicateJobError:
             raise HTTPException(
@@ -291,15 +290,14 @@ def make_router(config_path: str) -> APIRouter:
                 milvus_client.upsert(collection_name=collection_name, data=batch)
                 written += len(batch)
             milvus_client.flush(collection_name)
-        except Exception as e:
+        except Exception:
             logger.error(
-                f"Patch of {file_id} failed after {written}/{len(rows)} chunks: {e}",
-                exc_info=True,
+                f"Patch of {file_id} failed after {written}/{len(rows)} chunks"
             )
             raise HTTPException(
                 status_code=500,
                 detail=f"Patch failed after {written}/{len(rows)} chunks were "
-                f"written: {e}. The patch is idempotent, send it again",
+                "written. The patch is idempotent, send it again",
             )
 
     def _stage_upload(file: UploadFile, filename: str) -> tuple[str, str]:
@@ -345,20 +343,24 @@ def make_router(config_path: str) -> APIRouter:
                 )
                 if str(device).startswith("cuda"):
                     torch.cuda.set_device(torch.device(device))
-                if replace:
-                    indexer.client.delete(
-                        collection_name=collection_name,
-                        filter=f"document_id == {json.dumps(file_id)}",
+                with _file_write_lock(file_id):
+                    dest = FilePath(UPLOAD_DIR) / file_id
+                    if replace:
+                        if not dest.exists():
+                            raise FileNotFoundError(f"File {file_id} was deleted")
+                        _existing_indexed_file(file_id, collection_name)
+                        indexer.client.delete(
+                            collection_name=collection_name,
+                            filter=f"document_id == {json.dumps(file_id)}",
+                        )
+                    elif dest.exists():
+                        raise FileExistsError(f"File {file_id} already exists")
+                    indexer.index_documents(
+                        documents=documents, collection_name=collection_name
                     )
-                indexer.index_documents(
-                    documents=documents, collection_name=collection_name
-                )
-                indexer.client.flush(collection_name)
-
-                # Persist the permanent copy only on success
-                dest = FilePath(UPLOAD_DIR) / file_id
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                shutil.copy2(os.path.join(input_dir, filename), dest)
+                    indexer.client.flush(collection_name)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    shutil.copy2(os.path.join(input_dir, filename), dest)
                 return {"chunks": len(documents)}
             finally:
                 shutil.rmtree(job_dir, ignore_errors=True)
@@ -618,7 +620,7 @@ def make_router(config_path: str) -> APIRouter:
             500: {"description": "Internal error while deleting the file"},
         },
     )
-    async def delete_file(
+    def delete_file(
         fileId: str = Path(..., description="ID of the file to delete"),
         collectionName: Optional[str] = Query(
             None,
@@ -633,16 +635,13 @@ def make_router(config_path: str) -> APIRouter:
         try:
             collection_name = _existing_collection(collectionName)
 
-            # Check if file exists
-            file_storage_path = FilePath(UPLOAD_DIR) / fileId
-            if not file_storage_path.exists():
-                raise HTTPException(
-                    status_code=404, detail=f"File with ID {fileId} not found"
-                )
-            _existing_indexed_file(fileId, collection_name)
-
-            # Held so a concurrent metadata patch cannot upsert the deleted chunks back
             with _reserved_file(fileId):
+                file_storage_path = FilePath(UPLOAD_DIR) / fileId
+                if not file_storage_path.exists():
+                    raise HTTPException(
+                        status_code=404, detail=f"File with ID {fileId} not found"
+                    )
+                _existing_indexed_file(fileId, collection_name)
                 # Delete from vector database first. Ensure that a failure keeps the local copy
                 delete_result = milvus_client.delete(
                     collection_name=collection_name,
@@ -759,12 +758,34 @@ def make_router(config_path: str) -> APIRouter:
 
         """
         collection_name = _existing_collection(collectionName)
-        rows = _existing_file_rows(fileId, collection_name)
+        with _file_write_lock(fileId):
+            iterator = milvus_client.query_iterator(
+                collection_name=collection_name,
+                filter=f"document_id == {json.dumps(fileId)}",
+                output_fields=["$meta"],
+                batch_size=FILE_ROWS_BATCH_SIZE,
+            )
+            count = 0
+            metadata = None
+            try:
+                for row in chain.from_iterable(iter(iterator.next, [])):
+                    row = {k: v for k, v in row.items() if k not in SCHEMA_FIELDS}
+                    metadata = (
+                        row if metadata is None else _shared_metadata(metadata, row)
+                    )
+                    count += 1
+            finally:
+                iterator.close()
+        if not count:
+            raise HTTPException(
+                status_code=404,
+                detail=f"File with ID {fileId} not found in collection {collection_name}",
+            )
         return {
             "fileId": fileId,
             "collectionName": collection_name,
-            "chunks": len(rows),
-            "metadata": _file_level_metadata(rows),
+            "chunks": count,
+            "metadata": metadata,
         }
 
     @router.patch(
@@ -790,9 +811,8 @@ def make_router(config_path: str) -> APIRouter:
             },
             404: {"description": "File or collection not found"},
             422: {
-                "description": "Invalid patch (protected key, wrong "
-                "type, non-scalar or non-finite value, empty filename, "
-                "or chunk-level key)"
+                "description": "Invalid patch (empty, protected key, "
+                "non-finite value or invalid filename)"
             },
             409: {"description": "File is being processed, retry later"},
             500: {
@@ -828,23 +848,16 @@ def make_router(config_path: str) -> APIRouter:
         # rewrites its chunks meanwhile (the stale rows would be upserted back)
         with _reserved_file(fileId):
             rows = _existing_file_rows(fileId, collection_name)
-            errors = _validate_metadata_patch(patch, rows)
+            errors = _validate_metadata_patch(patch)
             if errors:
                 raise HTTPException(status_code=422, detail=errors)
 
-            # Merge on every chunk: null deletes the key, the others are left untouched.
-            # Json body with null value is considered as python None type
-            # (https://docs.python.org/3/library/json.html#json-to-py-table)
             for row in rows:
-                for key, value in patch.items():
-                    if value is None:
-                        row.pop(key, None)
-                    else:
-                        row[key] = value
+                _merge_metadata(row, patch)
 
             _upsert_rows(fileId, collection_name, rows)
 
-        logger.info(f"Patched metadata of {fileId} ({len(rows)} chunks): {patch}")
+        logger.info(f"Patched metadata of {fileId} ({len(rows)} chunks)")
         return {
             "fileId": fileId,
             "collectionName": collection_name,
@@ -881,8 +894,8 @@ def make_router(config_path: str) -> APIRouter:
             },
             409: {"description": "File is being processed, retry later"},
             422: {
-                "description": "Invalid patch (protected key, wrong "
-                "type, non-scalar or non-finite value, empty filename)"
+                "description": "Invalid patch (empty, protected key, "
+                "non-finite value or invalid filename)"
             },
             500: {"description": "Write failed, send the patch again"},
         },
@@ -932,22 +945,14 @@ def make_router(config_path: str) -> APIRouter:
                     f"has no chunk ID, patch it with /v1/files/{fileId}/metadata)",
                 )
             row = rows[0]
-            # A single chunk: only the protected keys, value and type checks apply
-            errors = _validate_metadata_patch(patch, [row])
+            errors = _validate_metadata_patch(patch)
             if errors:
                 raise HTTPException(status_code=422, detail=errors)
 
-            # Merge on this chunk only: null deletes the key.
-            # A JSON null in the body arrives as None: FastAPI parses it with json.loads
-            # (https://docs.python.org/3/library/json.html#json-to-py-table)
-            for key, value in patch.items():
-                if value is None:
-                    row.pop(key, None)
-                else:
-                    row[key] = value
+            _merge_metadata(row, patch)
             _upsert_rows(fileId, collection_name, [row])
 
-        logger.info(f"Patched metadata of chunk {fileId}+{chunkId}: {patch}")
+        logger.info(f"Patched metadata of chunk {fileId}+{chunkId}")
         return {
             "fileId": fileId,
             "chunkId": chunkId,
