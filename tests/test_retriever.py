@@ -415,6 +415,24 @@ def test_qwen3_reranker_truncates_the_document(retriever):
     assert model.inputs.shape[1] == 400
 
 
+def test_qwen3_reranker_rejects_a_budget_smaller_than_its_prompt(retriever):
+    from mmore.rag.retriever import _qwen3_room
+
+    r = retriever.model_copy(
+        update={
+            "reranker_model": _CountA(),
+            "reranker_tokenizer": _CharTokenizer(),
+            "reranker_type": "qwen3",
+            "reranker_max_length": 50,  # the fixed prompt alone is longer
+        }
+    )
+    with pytest.raises(ValueError, match="use at least"):
+        r.rerank("q?", [Document(page_content="A" * 5000, metadata={})])
+    assert _qwen3_room(400, 399) == 1
+    with pytest.raises(ValueError):
+        _qwen3_room(399, 399)
+
+
 def test_query_instruction_and_dtype_reach_sentence_transformers():
     from mmore.rag.model import DenseModel
 

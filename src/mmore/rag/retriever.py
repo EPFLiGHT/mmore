@@ -81,6 +81,19 @@ class RetrieverConfig:
     pdf_processor: str = "PDFPyMuPDF4LLMProcessor"
 
 
+def _qwen3_room(max_length: int, fixed: int) -> int:
+    """Tokens left for instruction, query and document once the fixed prompt
+    parts (`fixed` tokens) are counted; reject a budget that leaves none (a
+    negative slice would cut from the end instead of truncating)."""
+    room = max_length - fixed
+    if room <= 0:
+        raise ValueError(
+            f"reranker_max_length={max_length} leaves no room for the document: the "
+            f"Qwen3-Reranker prompt alone takes {fixed} tokens; use at least {fixed + 1}"
+        )
+    return room
+
+
 class Retriever(BaseRetriever):
     """Handles similarity-based document retrieval from Milvus."""
 
@@ -163,6 +176,20 @@ class Retriever(BaseRetriever):
                 if config.reranker_type == "qwen3":
                     reranker_tokenizer = AutoTokenizer.from_pretrained(
                         config.reranker_model_name, padding_side="left"
+                    )
+                    # fail at start-up, not on the first query
+                    _qwen3_room(
+                        config.reranker_max_length,
+                        len(
+                            reranker_tokenizer.encode(
+                                _QWEN3_RERANKER_PREFIX, add_special_tokens=False
+                            )
+                        )
+                        + len(
+                            reranker_tokenizer.encode(
+                                _QWEN3_RERANKER_SUFFIX, add_special_tokens=False
+                            )
+                        ),
                     )
                     # cast: transformers' typing of .to() on causal LMs rejects a device
                     reranker_model = cast(
@@ -418,7 +445,7 @@ class Retriever(BaseRetriever):
         assert tok is not None and model is not None
         prefix = tok.encode(_QWEN3_RERANKER_PREFIX, add_special_tokens=False)
         suffix = tok.encode(_QWEN3_RERANKER_SUFFIX, add_special_tokens=False)
-        room = self.reranker_max_length - len(prefix) - len(suffix)
+        room = _qwen3_room(self.reranker_max_length, len(prefix) + len(suffix))
         ids = [
             prefix
             + tok.encode(
