@@ -23,7 +23,7 @@ from mmore.profiler import enable_profiling_from_env, profile_function
 from mmore.rag.model.dense.base import DenseModelConfig
 from mmore.rag.model.sparse.base import SparseModelConfig
 from mmore.rag.retriever import Retriever, RetrieverConfig
-from mmore.utils import load_config
+from mmore.utils import load_config, models_key
 from mmore.ux import quiet_noisy_libs, setup_logging, step_intro
 
 RETRIEVER_NAME = "Retrieve"
@@ -131,8 +131,8 @@ class RetrieverQuery(BaseModel):
 
 _ID_PATTERN = re.compile(r'^[^"+]+$')
 
-# (dense model name, dense is multimodal, sparse model name, sparse is multimodal)
-ModelsKey = tuple[str, bool, str, bool]
+# Every field of the (dense, sparse) model configs (mmore.utils.models_key)
+ModelsKey = tuple
 
 
 def _chunk_metadata(paragraph_positions) -> Optional[dict]:
@@ -163,12 +163,7 @@ def _collection_models(
 def _models_key(
     dense_config: DenseModelConfig, sparse_config: SparseModelConfig
 ) -> ModelsKey:
-    return (
-        dense_config.model_name,
-        dense_config.is_multimodal,
-        sparse_config.model_name,
-        sparse_config.is_multimodal,
-    )
+    return models_key(dense_config, sparse_config)
 
 
 def make_router(config_file: str) -> APIRouter:
