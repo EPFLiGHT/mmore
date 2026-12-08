@@ -1,0 +1,18 @@
+# Index for an international humanitarian law (IHL) corpus, used with
+# examples/icrc/rag_config.yaml: Qwen3-Embedding-4B for dense search, SPLADE for
+# sparse search. Same models as examples/index/qwen3/config.yaml; the query
+# instruction is stored in the index, so the retriever embeds queries with it.
+indexer:
+  dense_model:
+    model_name: Qwen/Qwen3-Embedding-4B
+    is_multimodal: false
+    query_instruction: Given a web search query, retrieve relevant passages that answer the query
+    dtype: bfloat16
+  sparse_model:
+    model_name: splade
+    is_multimodal: false
+  db:
+    uri: ./icrc.db
+    name: my_db
+collection_name: icrc
+documents_path: 'examples/postprocessor/outputs/merged/results.jsonl'

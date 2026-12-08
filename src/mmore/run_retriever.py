@@ -23,7 +23,7 @@ from mmore.profiler import enable_profiling_from_env, profile_function
 from mmore.rag.model.dense.base import DenseModelConfig
 from mmore.rag.model.sparse.base import SparseModelConfig
 from mmore.rag.retriever import Retriever, RetrieverConfig
-from mmore.utils import load_config
+from mmore.utils import load_config, models_key
 from mmore.ux import quiet_noisy_libs, setup_logging, step_intro
 
 RETRIEVER_NAME = "Retrieve"
@@ -131,10 +131,6 @@ class RetrieverQuery(BaseModel):
 
 _ID_PATTERN = re.compile(r'^[^"+]+$')
 
-# (dense model name, dense is multimodal, sparse model name, sparse is multimodal)
-ModelsKey = tuple[str, bool, str, bool]
-
-
 def _chunk_metadata(paragraph_positions) -> Optional[dict]:
     if not paragraph_positions:
         return None
@@ -160,17 +156,6 @@ def _collection_models(
     )
 
 
-def _models_key(
-    dense_config: DenseModelConfig, sparse_config: SparseModelConfig
-) -> ModelsKey:
-    return (
-        dense_config.model_name,
-        dense_config.is_multimodal,
-        sparse_config.model_name,
-        sparse_config.is_multimodal,
-    )
-
-
 def make_router(config_file: str) -> APIRouter:
     quiet_noisy_libs()
     router = APIRouter()
@@ -191,8 +176,8 @@ def make_router(config_file: str) -> APIRouter:
     configured_dense, configured_sparse = _collection_models(
         retriever_obj.client, config.collection_name
     )
-    models_retrievers: dict[ModelsKey, Retriever] = {
-        _models_key(configured_dense, configured_sparse): retriever_obj
+    models_retrievers: dict[tuple, Retriever] = {
+        models_key(configured_dense, configured_sparse): retriever_obj
     }
 
     def _existing_collection(collection_name: Optional[str]) -> str:
@@ -211,7 +196,7 @@ def make_router(config_file: str) -> APIRouter:
             dense_config, sparse_config = _collection_models(
                 retriever_obj.client, collection_name
             )
-            key = _models_key(dense_config, sparse_config)
+            key = models_key(dense_config, sparse_config)
             if key not in models_retrievers:
                 models_retrievers[key] = retriever_obj.with_models(
                     dense_config, sparse_config

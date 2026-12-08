@@ -150,6 +150,8 @@ class Indexer:
             field_name="dense_embedding",
             model_name=self.dense_model_config.model_name,
             is_multimodal=self.dense_model_config.is_multimodal,
+            query_instruction=self.dense_model_config.query_instruction or "",
+            dtype=self.dense_model_config.dtype or "",
             metric_type="COSINE",
             index_type="IVF_FLAT",
             params={"nlist": 128},
@@ -266,6 +268,9 @@ def get_model_from_index(
         return DenseModelConfig(
             model_name=index_config["model_name"],
             is_multimodal=index_config.get("is_multimodal", "False") == "True",
+            # absent in indexes built before query_instruction existed
+            query_instruction=index_config.get("query_instruction") or None,
+            dtype=index_config.get("dtype") or None,  # type: ignore[arg-type]
         )
     elif index_name == "sparse_embedding":
         index_config = client.describe_index(collection_name, index_name)

@@ -52,7 +52,7 @@ dependencies = [
 
 process = [
     # Document processing + post-processing
-    "transformers>=4.44",
+    "transformers>=4.51",
     "PyMuPDF",
     "pymupdf4llm>=1.28,<2",
     "marker-pdf>=1.10.2,<2",
@@ -94,8 +94,8 @@ index = [
     "pymilvus-model>=0.3.2",
     "milvus-model>=0.2.12",
     "langchain-milvus>=0.1.8",
-    "sentence-transformers",
-    "transformers>=4.44",
+    "sentence-transformers>=2.4",
+    "transformers>=4.51",
     "scipy>=1.8",
 ]
 
@@ -106,7 +106,7 @@ llm = [
     "langchain-aws>=0.2",
     "langchain-cohere>=0.3",
     "langchain-community>=0.3",
-    "langchain-huggingface>=0.1",
+    "langchain-huggingface>=0.2",
     "langchain-mistralai>=0.2",
     "langchain-openai>=0.3",
     "cohere>=5.0",

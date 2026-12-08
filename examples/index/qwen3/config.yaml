@@ -1,0 +1,19 @@
+# Index for examples/rag/qwen3/config.yaml: Qwen3-Embedding-4B (2560 dimensions)
+# for dense search, SPLADE for sparse search. The query instruction is stored in
+# the index, so the retriever embeds queries with it; documents get none.
+# Changing the dense model or the instruction means building the index again.
+# Qwen/Qwen3-Embedding-0.6B is the lighter choice (1024 dimensions, runs on CPU).
+indexer:
+  dense_model:
+    model_name: Qwen/Qwen3-Embedding-4B
+    is_multimodal: false
+    query_instruction: Given a web search query, retrieve relevant passages that answer the query
+    dtype: bfloat16  # float32 (the default) needs twice the memory and can run out on long chunks
+  sparse_model:
+    model_name: splade
+    is_multimodal: false
+  db:
+    uri: ./qwen3_demo.db
+    name: my_db
+collection_name: my_docs
+documents_path: 'examples/postprocessor/outputs/merged/results.jsonl'

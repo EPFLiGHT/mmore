@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 import os
 from enum import Enum
@@ -75,6 +76,15 @@ retrievers = {}
 _collection_models: Dict[str, Tuple["DenseModelConfig", "SparseModelConfig"]] = {}
 
 
+def models_key(
+    dense_config: "DenseModelConfig", sparse_config: "SparseModelConfig"
+) -> Tuple:
+    """Cache key of a (dense, sparse) model pair: every field of both configs, so
+    settings such as the dense model's query_instruction or dtype give separate
+    models instead of reusing one loaded with other settings."""
+    return dataclasses.astuple(dense_config) + dataclasses.astuple(sparse_config)
+
+
 def _get_shared_indexer(
     models: Tuple["DenseModelConfig", "SparseModelConfig"],
     uri: str,
@@ -89,13 +99,7 @@ def _get_shared_indexer(
     from .index.indexer import Indexer
 
     dense_config, sparse_config = models
-    key = (
-        dense_config.model_name,
-        dense_config.is_multimodal,
-        sparse_config.model_name,
-        sparse_config.is_multimodal,
-        device,
-    )
+    key = models_key(dense_config, sparse_config) + (device,)
     if key not in indexers:
         indexers[key] = Indexer(
             dense_model_config=dense_config,
